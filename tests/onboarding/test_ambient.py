@@ -990,3 +990,31 @@ def test_claude_managed_gateway_first_readable_file_decides(clean_env, monkeypat
     low.write_text(json.dumps(_ISAAC_CLAUDE_SETTINGS))
     monkeypatch.setattr(ambient, "CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (high, low))
     assert ambient.claude_managed_gateway() == (None, False)
+
+
+def test_codex_auth_path_honours_codex_home(tmp_path, monkeypatch) -> None:
+    """Detection looks where Codex actually stores the login.
+
+    Regression: a managed runner mounts its Codex credential at the path
+    ``CODEX_HOME`` names, not under ``$HOME``. Reading only ``~/.codex`` made
+    ``detect_providers()`` return nothing on such a deployment, so a spec naming
+    a codex provider failed to resolve while the credential sat readable on
+    disk.
+    """
+    from omnigent.onboarding.ambient import _codex_auth_path
+
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert _codex_auth_path() == home / ".codex" / "auth.json"
+
+    mounted = tmp_path / "mnt" / "codex"
+    mounted.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(mounted))
+    assert _codex_auth_path() == mounted / "auth.json"
+
+    # docker compose forwards ${VAR:-} as an empty string; that is unset.
+    monkeypatch.setenv("CODEX_HOME", "   ")
+    assert _codex_auth_path() == home / ".codex" / "auth.json"

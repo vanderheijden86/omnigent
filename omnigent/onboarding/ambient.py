@@ -141,10 +141,21 @@ def _claude_credentials_path() -> Path:
 def _codex_auth_path() -> Path:
     """Return the path to the Codex CLI's stored login credentials.
 
-    Honors ``$HOME`` so the check can be redirected in tests.
+    Honors ``CODEX_HOME``, which is where the Codex CLI itself stores that
+    login, then ``$HOME`` so the check can be redirected in tests. Without the
+    first, a deployment that mounts the credential somewhere else is reported as
+    having no Codex login at all: detection finds nothing, no provider is
+    synthesized, and a spec naming one fails to resolve — while the file sits
+    readable at the path ``CODEX_HOME`` names. The rest of the codebase already
+    treats ``CODEX_HOME`` as authoritative (see
+    ``omnigent.inner.codex_executor._codex_home_config_source_from_env``); this
+    is the one place that did not.
 
-    :returns: Path to ``~/.codex/auth.json``.
+    :returns: Path to ``$CODEX_HOME/auth.json``, else ``~/.codex/auth.json``.
     """
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    if codex_home:
+        return Path(codex_home) / "auth.json"
     return Path(os.path.expanduser("~")) / ".codex" / "auth.json"
 
 
