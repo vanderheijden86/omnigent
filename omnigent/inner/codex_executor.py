@@ -404,6 +404,13 @@ def _kill_process_tree(process: _Process | None) -> None:
 # daemon doesn't inherit (e.g. an nvm-managed global bin dir).
 _CODEX_PATH_ENV = "OMNIGENT_CODEX_PATH"
 
+# Deployment-supplied Codex login source, for installs where the credential is
+# managed centrally rather than by a `codex login` in the account's own home.
+# Authoritative when set, and never treated as a private session home: a
+# managed runner's CODEX_HOME IS a private home by the time this resolves, and
+# the ~/.codex fallback that follows from it does not exist in a container.
+CODEX_AUTH_HOME_ENV_VAR = "OMNIGENT_CODEX_AUTH_HOME"
+
 
 def _find_codex_cli() -> str | None:
     """Resolve the ``codex`` CLI binary (override → ``PATH`` → global dirs)."""
@@ -783,9 +790,17 @@ def _codex_home_config_source_from_env() -> Path:
     can inherit a parent private home, so this resolver maps that specific
     inherited session-state home back to the user's default ``~/.codex``.
 
+    ``OMNIGENT_CODEX_AUTH_HOME`` overrides both. A deployment that mounts one
+    centrally managed credential names it there, and it is returned unexamined:
+    the private-home remapping below would otherwise send a managed runner to a
+    ``~/.codex`` that no one has ever logged into.
+
     :returns: Host Codex home to read ``auth.json`` and ``config.toml`` from,
         e.g. ``Path.home() / ".codex"`` or an explicit user ``CODEX_HOME``.
     """
+    explicit_source = (os.environ.get(CODEX_AUTH_HOME_ENV_VAR) or "").strip()
+    if explicit_source:
+        return Path(explicit_source)
     home_codex_home = Path.home() / ".codex"
     return _resolve_codex_home_config_source(
         Path(os.environ.get("CODEX_HOME") or str(home_codex_home)),

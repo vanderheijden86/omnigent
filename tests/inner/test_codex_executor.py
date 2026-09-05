@@ -4094,3 +4094,53 @@ def test_run_turn_clears_stale_gateway_error_at_turn_start():
         assert not any(isinstance(e, ExecutorError) for e in events), events
 
     _run(_t())
+
+
+def test_codex_auth_home_env_overrides_private_home_fallback(tmp_path, monkeypatch) -> None:
+    """A managed runner reads its centrally mounted credential, not ``~/.codex``.
+
+    Regression: a managed sandbox runs Codex with a private per-session
+    ``CODEX_HOME``, and the zygote replaces ``os.environ`` with that session
+    env. The resolver then saw a private home, found no symlinks in it yet, and
+    fell back to ``~/.codex`` — which in a container no one has ever logged
+    into, so ``auth.json`` was never bridged and the TUI sat on the sign-in
+    prompt. ``OMNIGENT_CODEX_AUTH_HOME`` names the real source and must win.
+    """
+    from omnigent.inner.codex_executor import (
+        CODEX_AUTH_HOME_ENV_VAR,
+        _codex_home_config_source_from_env,
+    )
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    private_home = tmp_path / ".omnigent" / "codex-native" / "abc123" / "codex-home"
+    private_home.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(private_home))
+
+    # Without the override the private home resolves back to ~/.codex, which is
+    # the empty directory that made this fail.
+    monkeypatch.delenv(CODEX_AUTH_HOME_ENV_VAR, raising=False)
+    assert _codex_home_config_source_from_env() == fake_home / ".codex"
+
+    managed_source = tmp_path / "mnt" / "codex"
+    managed_source.mkdir(parents=True)
+    (managed_source / "auth.json").write_text("{}")
+    monkeypatch.setenv(CODEX_AUTH_HOME_ENV_VAR, str(managed_source))
+    assert _codex_home_config_source_from_env() == managed_source
+
+
+def test_codex_auth_home_env_ignored_when_blank(tmp_path, monkeypatch) -> None:
+    """An empty value is unset: ``docker compose`` forwards ``${VAR:-}`` as ``""``."""
+    from omnigent.inner.codex_executor import (
+        CODEX_AUTH_HOME_ENV_VAR,
+        _codex_home_config_source_from_env,
+    )
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv(CODEX_AUTH_HOME_ENV_VAR, "   ")
+    assert _codex_home_config_source_from_env() == fake_home / ".codex"
