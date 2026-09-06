@@ -1353,6 +1353,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                     "secret_mounts",
                     "pod_ready_timeout_s",
                     "runtime_class",
+                    "seccomp_profile",
                 },
                 "sandbox.kubernetes",
             )
@@ -1376,6 +1377,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 raw, "kubernetes", "pod_ready_timeout_s"
             ),
             runtime_class=_parse_provider_string(raw, "kubernetes", "runtime_class"),
+            seccomp_profile=_parse_kubernetes_seccomp_profile(raw),
         )
         token_ttl_s = KUBERNETES_MANAGED_TOKEN_TTL_S
     elif provider in community:
@@ -2343,6 +2345,63 @@ def _validate_kubernetes_identifiers(
             )
 
 
+def _parse_kubernetes_seccomp_profile(
+    raw: dict[str, object],
+) -> dict[str, object] | None:
+    """
+    Extract and validate the optional ``sandbox.kubernetes.seccomp_profile``.
+
+    Shape mirrors a Pod ``seccompProfile``: ``{type: RuntimeDefault | Localhost
+    | Unconfined, localhostProfile?: <path>}``. Omitting the key keeps the
+    hardened ``RuntimeDefault`` every runner Pod has always had; it exists so an
+    operator whose runner agents need an in-Pod sandbox (``linux_bwrap``) can
+    supply a ``Localhost`` profile that permits ``unshare(CLONE_NEWUSER)``,
+    which ``RuntimeDefault`` denies. Validated at parse time so a typo fails
+    server startup, not the first managed launch.
+
+    :param raw: The raw ``sandbox`` mapping.
+    :returns: The validated ``seccompProfile`` mapping, or ``None`` when omitted.
+    :raises ValueError: When the block or any field has the wrong shape.
+    """
+    section = _parse_provider_section(raw, "kubernetes")
+    if section is None:
+        return None
+    value = section.get("seccomp_profile")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(
+            "server config 'sandbox.kubernetes.seccomp_profile' must be a "
+            "mapping with a 'type' and an optional 'localhostProfile'"
+        )
+    kind = value.get("type")
+    if kind not in ("RuntimeDefault", "Localhost", "Unconfined"):
+        raise ValueError(
+            "server config 'sandbox.kubernetes.seccomp_profile.type' must be "
+            "one of 'RuntimeDefault', 'Localhost', 'Unconfined'"
+        )
+    normalized: dict[str, object] = {"type": kind}
+    local = value.get("localhostProfile")
+    if kind == "Localhost":
+        if not isinstance(local, str) or not local:
+            raise ValueError(
+                "server config 'sandbox.kubernetes.seccomp_profile' with "
+                "type 'Localhost' requires a non-empty 'localhostProfile' path"
+            )
+        normalized["localhostProfile"] = local
+    elif local is not None:
+        raise ValueError(
+            "server config 'sandbox.kubernetes.seccomp_profile.localhostProfile' "
+            "is only valid when type is 'Localhost'"
+        )
+    for extra in set(value) - {"type", "localhostProfile"}:
+        raise ValueError(
+            f"server config 'sandbox.kubernetes.seccomp_profile' has an unknown "
+            f"key {extra!r} (expected 'type' or 'localhostProfile')"
+        )
+    return normalized
+
+
 def _parse_kubernetes_resources(raw: dict[str, object]) -> dict[str, object] | None:
     """
     Extract and validate the optional ``sandbox.kubernetes.resources`` block.
@@ -2648,6 +2707,7 @@ def _kubernetes_launcher_factory(
     secret_mounts: list[dict[str, object]] | None,
     pod_ready_timeout_s: int | None,
     runtime_class: str | None,
+    seccomp_profile: dict[str, object] | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: kubernetes`` path.
@@ -2711,6 +2771,7 @@ def _kubernetes_launcher_factory(
             secret_mounts=secret_mounts,
             pod_ready_timeout_s=pod_ready_timeout_s,
             runtime_class=runtime_class,
+            seccomp_profile=seccomp_profile,
         )
 
     return _build

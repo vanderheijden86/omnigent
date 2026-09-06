@@ -219,6 +219,7 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.secret_mounts: list[dict[str, object]] | None = None
         self.pod_ready_timeout_s: int | None = None
         self.runtime_class: str | None = None
+        self.seccomp_profile: dict[str, object] | None = None
         self.prepared = False
         self.provisioned_names: list[str] = []
         self.commands: list[str] = []
@@ -579,6 +580,7 @@ def install_fake_kubernetes_launcher(
         secret_mounts: list[dict[str, object]] | None = None,
         pod_ready_timeout_s: int | None = None,
         runtime_class: str | None = None,
+        seccomp_profile: dict[str, object] | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -594,6 +596,7 @@ def install_fake_kubernetes_launcher(
         fake.secret_mounts = secret_mounts
         fake.pod_ready_timeout_s = pod_ready_timeout_s
         fake.runtime_class = runtime_class
+        fake.seccomp_profile = seccomp_profile
         return fake
 
     monkeypatch.setattr(kubernetes_mod, "KubernetesSandboxLauncher", _ctor)

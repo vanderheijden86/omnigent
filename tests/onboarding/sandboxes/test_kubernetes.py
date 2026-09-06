@@ -299,6 +299,21 @@ def test_build_job_manifest_runtime_class_sets_runtime_class_name() -> None:
     assert _pod_spec(manifest)["runtimeClassName"] == "kata"
 
 
+def test_build_job_manifest_omits_seccomp_profile_key_uses_runtime_default() -> None:
+    """No seccomp_profile → the hardened RuntimeDefault every runner Pod had."""
+    manifest = build_job_manifest(**_MANIFEST_KW)
+    assert _pod_spec(manifest)["securityContext"]["seccompProfile"] == {
+        "type": "RuntimeDefault"
+    }
+
+
+def test_build_job_manifest_seccomp_profile_localhost_is_used_verbatim() -> None:
+    """An operator Localhost profile replaces RuntimeDefault on the Pod."""
+    profile = {"type": "Localhost", "localhostProfile": "profiles/userns.json"}
+    manifest = build_job_manifest(**{**_MANIFEST_KW, "seccomp_profile": profile})
+    assert _pod_spec(manifest)["securityContext"]["seccompProfile"] == profile
+
+
 def test_build_job_manifest_pvc_mounts_land_on_host_container_only() -> None:
     """Each pvc_mounts entry becomes a persistentVolumeClaim volume mounted on host only."""
     manifest = build_job_manifest(

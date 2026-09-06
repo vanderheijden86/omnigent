@@ -588,6 +588,7 @@ def build_job_manifest(
     active_deadline_seconds: int = _JOB_ACTIVE_DEADLINE_S,
     ttl_seconds_after_finished: int = _JOB_TTL_SECONDS_AFTER_FINISHED,
     runtime_class: str | None = None,
+    seccomp_profile: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """
     Build the sandbox Job manifest as a plain dict.
@@ -849,7 +850,11 @@ def build_job_manifest(
             "runAsGroup": _RUN_AS_GID,
             "fsGroup": _RUN_AS_GID,
             "fsGroupChangePolicy": "OnRootMismatch",
-            "seccompProfile": {"type": "RuntimeDefault"},
+            "seccompProfile": (
+                dict(seccomp_profile)
+                if seccomp_profile is not None
+                else {"type": "RuntimeDefault"}
+            ),
         },
         "volumes": [{"name": "home", "emptyDir": {}}, *pvc_volumes, *secret_volumes],
         "initContainers": [init_container],
@@ -1118,6 +1123,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         secret_mounts: Sequence[Mapping[str, object]] | None = None,
         pod_ready_timeout_s: int | None = None,
         runtime_class: str | None = None,
+        seccomp_profile: Mapping[str, object] | None = None,
     ) -> None:
         """
         Store provider config for lazy use by :meth:`start_host` / :meth:`terminate`.
@@ -1141,6 +1147,9 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         self._secret_mounts = list(secret_mounts) if secret_mounts else None
         self._pod_ready_timeout_s = pod_ready_timeout_s
         self._runtime_class = runtime_class
+        self._seccomp_profile = (
+            dict(seccomp_profile) if seccomp_profile is not None else None
+        )
         self._core: k8s_client.CoreV1Api | None = None
         self._batch: k8s_client.BatchV1Api | None = None
         self._api_client: k8s_client.ApiClient | None = None
@@ -1433,6 +1442,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
                     secret_mounts=self._secret_mounts,
                     agent_name=agent_name,
                     runtime_class=self._runtime_class,
+                    seccomp_profile=self._seccomp_profile,
                 )
                 # Secret before Job so the Pod's secretKeyRef resolves
                 # immediately.
