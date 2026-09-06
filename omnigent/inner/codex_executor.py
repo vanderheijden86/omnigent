@@ -31,7 +31,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
@@ -57,6 +57,7 @@ from .databricks_executor import (
     _databricks_gateway_host,
 )
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
+from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .executor import (
     Executor,
     ExecutorConfig,
@@ -76,6 +77,14 @@ from .executor import (
 )
 from .hook_scripts.subagent_router import HOOK_TIMEOUT_HEADROOM_S as _ROUTER_HOOK_HEADROOM_S
 from .hook_scripts.subagent_router import REQUEST_TIMEOUT_S as _ROUTER_REQUEST_TIMEOUT_S
+from .sandbox import (
+    SandboxPolicy,
+    cleanup_private_tmpdir,
+    create_exec_launcher,
+    create_private_tmpdir,
+    resolve_sandbox,
+    with_additional_write_roots,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2040,6 +2049,25 @@ def _latest_buffered_agent_message(message_buffers: dict[str, str]) -> str:
     return next(reversed(message_buffers.values()))
 
 
+def _effective_sandbox_mode(spec: OSEnvSpec | None, *, sandbox_wrapped: bool) -> str:
+    """Codex's own per-turn sandbox mode, given whether Omnigent wrapped it.
+
+    Behind Omnigent's jail, Codex's nested sandbox is stood down: two sandboxes
+    in series means the inner one silently narrows what the operator's
+    ``os_env`` grants, so a ``write_paths`` Omnigent honours would still be
+    refused by Codex's own workspace rules. The declared boundary becomes the
+    only one.
+
+    The condition is the wrap having actually taken effect, never merely having
+    been requested. A launch that degraded to unwrapped keeps Codex's sandbox,
+    because relaxing it there would leave the agent less confined than it was
+    before any of this existed.
+    """
+    if sandbox_wrapped:
+        return "danger-full-access"
+    return _sandbox_mode(spec)
+
+
 def _sandbox_mode(spec: OSEnvSpec | None) -> str:
     if spec is None:
         return "read-only"
@@ -2242,6 +2270,7 @@ class _CodexAppServerSession:
         disable_native_tools: bool = False,
         bundle_dir: Path | None = None,
         skills_filter: str | list[str] = "all",
+        os_env_spec: OSEnvSpec | None = None,
     ) -> None:
         self._codex_path = codex_path
         self._cwd = cwd
@@ -2252,6 +2281,14 @@ class _CodexAppServerSession:
         self._disable_native_tools = disable_native_tools
         self._bundle_dir = bundle_dir
         self._skills_filter = skills_filter
+        self._os_env_spec = os_env_spec
+        # Whether the app-server was actually launched behind Omnigent's
+        # sandbox. Read by the executor to decide Codex's OWN per-turn sandbox
+        # mode: only a real wrap justifies standing Codex's sandbox down, so a
+        # degraded launch must leave it in force.
+        self.sandbox_wrapped = False
+        self._egress_handle: EgressProxyHandle | None = None
+        self._egress_tmpdir: Path | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -2291,6 +2328,99 @@ class _CodexAppServerSession:
         # Serialize concurrent writes to the subprocess stdin so that parallel
         # tool-call responses don't interleave bytes on the pipe.
         self._stdin_lock = asyncio.Lock()
+
+    def _bootstrap_egress_proxy(
+        self,
+        sandbox: SandboxPolicy,
+        env: dict[str, str],
+        rules: Sequence[str],
+    ) -> SandboxPolicy:
+        """Start the parent-side MITM proxy and bake it into policy and env.
+
+        Mirrors the terminal path. The scratch tmpdir is added to the policy's
+        write roots *before* the policy is encoded, or the sandbox would not
+        bind it into the namespace and the CA bundle and relay socket the
+        launcher needs at activate time would be invisible from inside.
+
+        ``require_auth=False`` for the same reason the terminal uses it: the
+        only channel for a token here is the spawn env, and a token there is
+        readable via ``ps -E`` by any same-UID process, which buys nothing over
+        the relay's other defences (ephemeral port, default-deny on private
+        destinations, the allow-list itself).
+        """
+        self._egress_tmpdir = create_private_tmpdir()
+        sandbox = with_additional_write_roots(sandbox, [self._egress_tmpdir])
+        handle = start_egress_proxy(
+            rules=rules,
+            tmpdir=self._egress_tmpdir,
+            allow_private_destinations=bool(
+                getattr(self._os_env_spec.sandbox, "egress_allow_private_destinations", False)
+                if self._os_env_spec is not None and self._os_env_spec.sandbox is not None
+                else False
+            ),
+            require_auth=False,
+        )
+        self._egress_handle = handle
+        apply_egress_env(
+            env,
+            relay_port=handle.relay_port,
+            ca_bundle_path=handle.ca_bundle_path,
+            auth_token=None,
+        )
+        return replace(
+            sandbox,
+            egress_relay_port=handle.relay_port,
+            egress_socket_path=str(handle.socket_path),
+        )
+
+    def _launch_program(self, proc_env: dict[str, str]) -> str:
+        """Resolve the program to exec for the app-server.
+
+        Returns a sandbox launcher path when the agent declares an active
+        ``os_env.sandbox``, otherwise the codex binary itself. Sets
+        :attr:`sandbox_wrapped` to record which happened, because Codex's own
+        per-turn sandbox may only be stood down when Omnigent's jail actually
+        took effect.
+
+        Degrades rather than raising. The wrap is built from an operator's spec
+        and the host's layout, and a spec that cannot be honoured here (an
+        unavailable backend, an un-grantable path) should cost the agent its
+        sandbox, loudly, not its ability to start at all — the same contract
+        the claude-sdk CLI wrap settled on.
+        """
+        self.sandbox_wrapped = False
+        if self._os_env_spec is None:
+            return self._codex_path
+        cwd = Path(self._cwd or os.getcwd())
+        try:
+            sandbox = resolve_sandbox(self._os_env_spec, cwd)
+            if not sandbox.active:
+                return self._codex_path
+            # Grant the private CODEX_HOME this launch was just handed. It is
+            # granted explicitly rather than left to the cwd grant: when the
+            # cwd is read-only, ``start()`` falls back to the system temp dir,
+            # which no cwd grant covers, and Codex would then fail writing its
+            # own config and history inside an otherwise working jail.
+            if self._codex_home_dir is not None:
+                sandbox = with_additional_write_roots(sandbox, [self._codex_home_dir])
+            rules = (
+                self._os_env_spec.sandbox.egress_rules
+                if self._os_env_spec.sandbox is not None
+                else None
+            )
+            if rules:
+                sandbox = self._bootstrap_egress_proxy(sandbox, proc_env, rules)
+            launcher = create_exec_launcher(self._codex_path, sandbox)
+        except (OSError, ValueError, NotImplementedError) as exc:
+            logger.warning(
+                "codex sandbox wrap is infeasible (%s); starting the app-server "
+                "unwrapped, so os_env.sandbox does not confine it and Codex's "
+                "own sandbox stays in force",
+                describe_exception(exc),
+            )
+            return self._codex_path
+        self.sandbox_wrapped = True
+        return launcher
 
     async def start(self) -> None:
         if self._started:
@@ -2372,7 +2502,7 @@ class _CodexAppServerSession:
         # This prevents subagent sessions from polluting the user's Codex history.
         proc_env = {**self._env, "CODEX_HOME": str(self._codex_home_dir)}
         try:
-            argv = [self._codex_path, "app-server"]
+            argv = [self._launch_program(proc_env), "app-server"]
             for override in self._codex_config_overrides:
                 argv.extend(["-c", override])
             self._proc = await _create_subprocess_exec(
@@ -2433,6 +2563,7 @@ class _CodexAppServerSession:
             self.thread_id = None
             self.active_turn_id = None
             self._cleanup_process_cwd()
+            self._teardown_egress()
             return
 
         if self._proc is not None and self._proc.returncode is None:
@@ -2468,6 +2599,21 @@ class _CodexAppServerSession:
         self.active_turn_id = None
         self._recent_events.clear()
         self._cleanup_process_cwd()
+        self._teardown_egress()
+
+    def _teardown_egress(self) -> None:
+        """Stop the egress proxy and drop its scratch dir. Idempotent.
+
+        The proxy owns a thread and a listening socket, so a session that
+        closed without this would leak both for the life of the process.
+        """
+        handle, self._egress_handle = self._egress_handle, None
+        if handle is not None:
+            with suppress(Exception):
+                handle.stop()
+        tmpdir, self._egress_tmpdir = self._egress_tmpdir, None
+        if tmpdir is not None:
+            cleanup_private_tmpdir(tmpdir)
 
     def _cleanup_process_cwd(self) -> None:
         if self._codex_home_dir is not None:
@@ -3275,6 +3421,7 @@ class _AppSessionFactory(Protocol):
         disable_native_tools: bool,
         bundle_dir: Path | None,
         skills_filter: str | list[str],
+        os_env_spec: OSEnvSpec | None,
     ) -> _CodexAppServerSession: ...
 
 
@@ -3289,6 +3436,7 @@ def _default_app_session_factory(
     disable_native_tools: bool,
     bundle_dir: Path | None,
     skills_filter: str | list[str],
+    os_env_spec: OSEnvSpec | None = None,
 ) -> _CodexAppServerSession:
     return _CodexAppServerSession(
         codex_path=codex_path,
@@ -3300,6 +3448,7 @@ def _default_app_session_factory(
         disable_native_tools=disable_native_tools,
         bundle_dir=bundle_dir,
         skills_filter=skills_filter,
+        os_env_spec=os_env_spec,
     )
 
 
@@ -3621,6 +3770,7 @@ class CodexExecutor(Executor):
             disable_native_tools=self._disable_native_tools,
             bundle_dir=self._bundle_dir,
             skills_filter=self._skills_filter,
+            os_env_spec=self._os_env_spec,
         )
         state.app_session = app_session
         state.signature = signature
@@ -3681,7 +3831,10 @@ class CodexExecutor(Executor):
             signature=signature,
             effective_cwd=effective_cwd,
         )
-        sandbox_mode = _sandbox_mode(self._os_env_spec)
+        sandbox_mode = _effective_sandbox_mode(
+            self._os_env_spec,
+            sandbox_wrapped=getattr(app_session, "sandbox_wrapped", False),
+        )
         if tools and sandbox_mode == "read-only":
             sandbox_mode = "workspace-write"
 
