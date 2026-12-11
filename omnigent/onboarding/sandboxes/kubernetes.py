@@ -69,6 +69,7 @@ from omnigent.onboarding.sandboxes.base import (
     SandboxHostLauncher,
     render_host_config_write_command,
 )
+from omnigent.onboarding.sandboxes.kubernetes_volumes import DNS_SUBDOMAIN, SessionPvcBinding
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
 if TYPE_CHECKING:
@@ -586,6 +587,7 @@ def build_job_manifest(
     secret_mounts: Sequence[Mapping[str, object]] | None = None,
     agent_name: str | None = None,
     session_id: str | None = None,
+    session_volume_uid: str | None = None,
     backoff_limit: int = _JOB_BACKOFF_LIMIT,
     active_deadline_seconds: int = _JOB_ACTIVE_DEADLINE_S,
     ttl_seconds_after_finished: int = _JOB_TTL_SECONDS_AFTER_FINISHED,
@@ -882,6 +884,9 @@ def build_job_manifest(
         # Opt-in only: an absent key (not an explicit None/null) keeps the
         # manifest byte-compatible with pre-runtime_class deployments.
         pod_spec["runtimeClassName"] = runtime_class
+    annotations = (
+        {"omnigent.ai/session-volume-uid": session_volume_uid} if session_volume_uid else {}
+    )
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -889,13 +894,17 @@ def build_job_manifest(
             "name": job_name,
             "namespace": namespace,
             "labels": labels,
+            **({"annotations": annotations} if annotations else {}),
         },
         "spec": {
             "backoffLimit": backoff_limit,
             "activeDeadlineSeconds": active_deadline_seconds,
             "ttlSecondsAfterFinished": ttl_seconds_after_finished,
             "template": {
-                "metadata": {"labels": labels},
+                "metadata": {
+                    "labels": labels,
+                    **({"annotations": annotations} if annotations else {}),
+                },
                 "spec": pod_spec,
             },
         },
@@ -1122,6 +1131,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         in_cluster: bool | None = None,
         resources: dict[str, object] | None = None,
         pvc_mounts: Sequence[Mapping[str, object]] | None = None,
+        session_pvc_binding: Mapping[str, object] | SessionPvcBinding | None = None,
         secret_mounts: Sequence[Mapping[str, object]] | None = None,
         pod_ready_timeout_s: int | None = None,
         runtime_class: str | None = None,
@@ -1145,6 +1155,11 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         self._in_cluster = in_cluster
         self._resources = resources
         self._pvc_mounts = list(pvc_mounts) if pvc_mounts else None
+        self._session_pvc_binding = (
+            SessionPvcBinding.model_validate(session_pvc_binding)
+            if session_pvc_binding is not None
+            else None
+        )
         self._secret_mounts = list(secret_mounts) if secret_mounts else None
         self._pod_ready_timeout_s = pod_ready_timeout_s
         self._runtime_class = runtime_class
@@ -1185,6 +1200,9 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
                 "ServiceAccount token; out of cluster, set a kubeconfig "
                 f"(KUBECONFIG or {KUBECONFIG_ENV_VAR}). Underlying error: {exc}"
             ) from exc
+        if self._session_pvc_binding is not None:
+            # The grant wait owns its deadline and retries.
+            cfg.retries = 0
         self._api_client = client.ApiClient(cfg)
         self._core = client.CoreV1Api(self._api_client)
         self._batch = client.BatchV1Api(self._api_client)
@@ -1362,6 +1380,85 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         """
         return _new_pod_name(name)
 
+    def _session_volume_mounts(
+        self,
+        namespace: str,
+        agent_name: str | None,
+        session_id: str | None,
+    ) -> tuple[list[Mapping[str, object]], str | None]:
+        """Wait for a platform grant before any credential or workload is created."""
+        from kubernetes.client.rest import ApiException
+        from urllib3.exceptions import HTTPError
+
+        mounts: list[Mapping[str, object]] = list(self._pvc_mounts or ())
+        binding = self._session_pvc_binding
+        if binding is None or agent_name not in binding.agents:
+            return mounts, None
+        if not session_id or not _is_valid_label_value(session_id):
+            raise click.ClickException("session volume binding requires a valid session_id")
+        core = self._load_core()
+        deadline = time.monotonic() + binding.timeout_s
+
+        def request_timeout() -> tuple[float, float]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise click.ClickException("timed out waiting for session volume binding")
+            return min(2.0, remaining / 2), remaining / 2
+
+        while True:
+            try:
+                registry = cast(
+                    "k8s_client.V1ConfigMap",
+                    core.read_namespaced_config_map(
+                        binding.config_map,
+                        namespace,
+                        _request_timeout=request_timeout(),
+                    ),
+                )
+                data = registry.data or {}
+                keys = [f"{session_id}.{suffix}" for suffix in ("agent", "claim", "uid")]
+                if any(key in data for key in keys):
+                    agent, claim, uid = (data.get(key) for key in keys)
+                    if (
+                        agent != agent_name
+                        or not isinstance(claim, str)
+                        or not isinstance(uid, str)
+                        or not uid
+                    ):
+                        raise click.ClickException("invalid or mismatched session volume grant")
+                    if len(claim) > 253 or not re.fullmatch(DNS_SUBDOMAIN, claim):
+                        raise click.ClickException("invalid claim in session volume grant")
+                    pvc = cast(
+                        "k8s_client.V1PersistentVolumeClaim",
+                        core.read_namespaced_persistent_volume_claim(
+                            claim,
+                            namespace,
+                            _request_timeout=request_timeout(),
+                        ),
+                    )
+                    if (
+                        pvc.metadata is None
+                        or pvc.metadata.uid != uid
+                        or pvc.metadata.deletion_timestamp is not None
+                    ):
+                        raise click.ClickException(
+                            "session volume claim was replaced or is deleting"
+                        )
+                    request_timeout()
+                    mounts.append(
+                        {"claim_name": claim, "mount_path": binding.mount_path, "read_only": False}
+                    )
+                    return mounts, uid
+            except ApiException as exc:
+                if exc.status not in (404, 429) and not 500 <= (exc.status or 0) < 600:
+                    raise click.ClickException("session volume registry access failed") from exc
+            except HTTPError:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise click.ClickException("timed out waiting for session volume binding")
+            time.sleep(min(1.0, remaining))
+
     def start_host(
         self,
         sandbox_id: str,
@@ -1420,6 +1517,9 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
             f"namespace '{namespace}' from {image}"
         )
         try:
+            pvc_mounts, session_volume_uid = self._session_volume_mounts(
+                namespace, agent_name, session_id
+            )
             try:
                 manifest = build_job_manifest(
                     job_name=sandbox_id,
@@ -1439,10 +1539,11 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
                     repo_branch=repo_branch,
                     host_config=host_config,
                     resources=self._resources,
-                    pvc_mounts=self._pvc_mounts,
+                    pvc_mounts=pvc_mounts,
                     secret_mounts=self._secret_mounts,
                     agent_name=agent_name,
                     session_id=session_id,
+                    session_volume_uid=session_volume_uid,
                     runtime_class=self._runtime_class,
                 )
                 # Secret before Job so the Pod's secretKeyRef resolves

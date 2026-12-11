@@ -153,6 +153,11 @@ value fails before the token Secret or workload is created. This metadata does
 not grant volume access. Admission policies that use it for authorization must
 also authenticate the workload creator and enforce the permitted volume binding.
 
+For deployment-owned, per-session claims, see
+[session volume grants](kubernetes-volume-grants.md). The optional provider wait lets a
+platform persist a grant after asynchronous session creation and before the
+Runner Job is created.
+
 `sandbox.reaper` is deployment-wide: configure it next to `provider` or
 `providers`, never inside one provider entry. One configurable loop covers every
 configured provider and dispatches termination through the provider recorded on

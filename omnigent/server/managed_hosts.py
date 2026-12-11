@@ -172,6 +172,9 @@ import click
 from fastapi import HTTPException
 
 from omnigent.db.utils import builtin_agent_id, now_epoch
+from omnigent.onboarding.sandboxes.kubernetes_volumes import (
+    RESERVED_MOUNT_PREFIXES as _KUBERNETES_RESERVED_MOUNT_PREFIXES,
+)
 from omnigent.stores.host_store import Host, HostStore
 
 if TYPE_CHECKING:
@@ -1370,6 +1373,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                     "in_cluster",
                     "resources",
                     "pvc_mounts",
+                    "session_pvc_binding",
                     "secret_mounts",
                     "pod_ready_timeout_s",
                     "runtime_class",
@@ -1391,6 +1395,9 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             in_cluster=_parse_provider_bool(raw, "kubernetes", "in_cluster"),
             resources=_parse_kubernetes_resources(raw),
             pvc_mounts=pvc_mounts,
+            session_pvc_binding=_parse_kubernetes_session_pvc_binding(
+                raw, pvc_mounts, secret_mounts
+            ),
             secret_mounts=secret_mounts,
             pod_ready_timeout_s=_parse_provider_positive_int(
                 raw, "kubernetes", "pod_ready_timeout_s"
@@ -2584,33 +2591,31 @@ def _parse_kubernetes_resources(raw: dict[str, object]) -> dict[str, object] | N
     return normalized
 
 
-# Path prefixes a pvc_mounts mount_path may not overlap — neither sitting at
-# or under one, nor mounting over one from an ancestor (a PVC at /home would
-# shadow the /home/omnigent mountpoint): the runner's writable-HOME emptyDir
-# (mirrors the launcher's _HOME_DIR — pinned by test), Kubernetes Secret
-# projections, the image's OS / scratch directories, and /opt (the host
-# image's omnigent venv lives at /opt/venv).
-_KUBERNETES_RESERVED_MOUNT_PREFIXES: tuple[str, ...] = (
-    "/home/omnigent",
-    # Secret projections live under /var/run/secrets; the Debian-based host
-    # image symlinks /var/run -> /run and /var/lock -> /run/lock, so every
-    # spelling is reserved in full to keep the lexical check consistent
-    # across the aliases.
-    "/var/run",
-    "/var/lock",
-    "/run",
-    "/tmp",
-    "/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/opt",
-    "/proc",
-    "/sys",
-    "/dev",
-)
+def _parse_kubernetes_session_pvc_binding(
+    raw: dict[str, object],
+    pvc_mounts: list[dict[str, object]] | None,
+    secret_mounts: list[dict[str, object]] | None,
+) -> dict[str, object] | None:
+    """Validate the platform registry and its fixed mount against other volumes."""
+    from omnigent.onboarding.sandboxes.kubernetes_volumes import SessionPvcBinding
+
+    section = _parse_provider_section(raw, "kubernetes") or {}
+    value = section.get("session_pvc_binding")
+    if value is None:
+        return None
+    binding = SessionPvcBinding.model_validate(value)
+    mounts = _parse_kubernetes_pvc_mounts(
+        {
+            "kubernetes": {
+                "pvc_mounts": [
+                    *(pvc_mounts or ()),
+                    {"claim_name": "session-volume", "mount_path": binding.mount_path},
+                ]
+            }
+        }
+    )
+    _reject_overlapping_kubernetes_mounts(mounts, secret_mounts)
+    return binding.model_dump()
 
 
 def _parse_kubernetes_pvc_mounts(raw: dict[str, object]) -> list[dict[str, object]] | None:
@@ -2829,6 +2834,7 @@ def _kubernetes_launcher_factory(
     secret_mounts: list[dict[str, object]] | None,
     pod_ready_timeout_s: int | None,
     runtime_class: str | None,
+    session_pvc_binding: dict[str, object] | None = None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: kubernetes`` path.
@@ -2855,6 +2861,8 @@ def _kubernetes_launcher_factory(
     :param resources: Validated ``resources`` block, or ``None`` for defaults.
     :param pvc_mounts: Normalized PVC mount entries added to every runner Pod,
         or ``None``.
+    :param session_pvc_binding: Platform registry configuration for selected
+        built-in agents, or ``None`` to disable session-specific claims.
     :param secret_mounts: Normalized Secret file-mount entries added to every
         runner Pod (rotation-friendly credential volumes), or ``None``.
     :param pod_ready_timeout_s: Pod-start wait budget in seconds, or ``None``
@@ -2889,6 +2897,7 @@ def _kubernetes_launcher_factory(
             in_cluster=in_cluster,
             resources=resources,
             pvc_mounts=pvc_mounts,
+            session_pvc_binding=session_pvc_binding,
             secret_mounts=secret_mounts,
             pod_ready_timeout_s=pod_ready_timeout_s,
             runtime_class=runtime_class,

@@ -223,6 +223,7 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.in_cluster: bool | None = None
         self.resources: dict[str, object] | None = None
         self.pvc_mounts: list[dict[str, object]] | None = None
+        self.session_pvc_binding: dict[str, object] | None = None
         self.secret_mounts: list[dict[str, object]] | None = None
         self.pod_ready_timeout_s: int | None = None
         self.runtime_class: str | None = None
@@ -623,6 +624,7 @@ def install_fake_kubernetes_launcher(
         in_cluster: bool | None = None,
         resources: dict[str, object] | None = None,
         pvc_mounts: list[dict[str, object]] | None = None,
+        session_pvc_binding: dict[str, object] | None = None,
         secret_mounts: list[dict[str, object]] | None = None,
         pod_ready_timeout_s: int | None = None,
         runtime_class: str | None = None,
@@ -638,6 +640,7 @@ def install_fake_kubernetes_launcher(
         fake.in_cluster = in_cluster
         fake.resources = resources
         fake.pvc_mounts = pvc_mounts
+        fake.session_pvc_binding = session_pvc_binding
         fake.secret_mounts = secret_mounts
         fake.pod_ready_timeout_s = pod_ready_timeout_s
         fake.runtime_class = runtime_class

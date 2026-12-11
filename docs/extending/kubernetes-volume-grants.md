@@ -1,0 +1,76 @@
+# Session volume grants
+
+The Kubernetes provider can resolve one writable claim from a platform-owned
+ConfigMap for selected built-in agents. It waits before creating the host token
+Secret or Runner workload. Ordinary agents retain their configured static mounts.
+
+This provider feature is not an admission boundary. Enable it only with platform
+RBAC and admission that deny forged identities, sibling claims and changed mount
+paths. A deployment that permits arbitrary Pod or Job creation can bypass a
+provider-side check. The platform remains responsible for quotas and retention.
+
+## Deployment configuration
+
+```yaml
+sandbox:
+  provider: kubernetes
+  server_url: http://omnigent.omnigent.svc.cluster.local:8080
+  kubernetes:
+    namespace: omnigent-sandboxes
+    session_pvc_binding:
+      config_map: review-volume-grants
+      agents: [review-project-agent]
+      mount_path: /review-store
+      timeout_s: 60
+```
+
+Use dedicated built-in identities for workloads that require a grant. The list is
+an exact match against the server-resolved agent name. User-created lookalikes
+receive no classifier and no session volume. The mount path is deployment-owned,
+must not overlap static PVC or Secret mounts, and cannot shadow image directories.
+The timeout is an integer from 1 to 300 seconds, with a default of 60.
+
+## Grant record
+
+The ConfigMap lives in the Runner namespace. For a stored session ID of
+`0123456789abcdef0123456789abcdef`, its data contains these three entries:
+
+```yaml
+data:
+  0123456789abcdef0123456789abcdef.agent: review-project-agent
+  0123456789abcdef0123456789abcdef.claim: review-run-one
+  0123456789abcdef0123456789abcdef.uid: 11111111-2222-3333-4444-555555555555
+```
+
+The platform creates the claim first and reads its actual UID. It writes all three
+entries atomically using the ConfigMap resourceVersion as a compare-and-swap
+condition. The provider checks the exact agent, claim name and live PVC UID. It
+rejects a partial record, a different agent, a replaced claim or a deleting claim.
+It also stamps `omnigent.ai/session-volume-uid` on the Job and Pod template so
+admission can compare the resolved UID against the current grant.
+
+## Launch and recovery
+
+Session creation returns its stored ID while provisioning runs in the background.
+The trusted dispatcher can then request the platform grant. An absent record,
+missing ConfigMap or missing claim waits only until the configured deadline.
+Transient API failures retry within that same deadline. Authorization failures
+fail immediately. No token Secret or Runner Job exists while the provider waits.
+
+Replacement and wake resolve the grant again. A new session can receive the same
+retained claim only through a new platform-authorized record. Never derive that
+authorization from task text, caller labels or a claim name supplied by an agent.
+Keep one writer for the run and observe the previous Pod gone before replacement.
+
+## Platform obligations
+
+The server needs `get` on the named ConfigMap and on relevant claims. It does not
+need permission to create or change those resources. Only the trusted platform
+writer may change grants. Admission must enforce the same session, built-in agent,
+claim, UID and fixed mount path for both Runner Jobs and their Pods. It must also
+authenticate the creator and reject a stale grant between lookup and Job creation.
+
+The provider neither creates nor deletes claims. Keep their lifetime independent
+of Runner Jobs, enforce storage quotas, and separate application release from
+evidence retirement. Revoking a grant prevents subsequent launches only when
+admission also enforces it. It does not detach a volume from an already running Pod.

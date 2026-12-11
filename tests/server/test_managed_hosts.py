@@ -979,6 +979,90 @@ def test_parse_kubernetes_invalid_block_fails_loud(
         )
 
 
+def test_parse_session_volume_configuration_reaches_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_binding = {
+        "config_map": "review-grants",
+        "agents": ["review-agent"],
+        "mount_path": "/review-store",
+    }
+    config = parse_sandbox_config(
+        {
+            "provider": "kubernetes",
+            "server_url": "http://server",
+            "kubernetes": {"session_pvc_binding": raw_binding},
+        }
+    )
+    fake = FakeSandboxLauncher()
+    install_fake_kubernetes_launcher(monkeypatch, fake)
+    assert config is not None
+    assert config.default.launcher_factory() is fake
+    assert fake.session_pvc_binding == {
+        **raw_binding,
+        "agents": ("review-agent",),
+        "timeout_s": 60,
+    }
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"config_map": "../other"},
+        {"agents": []},
+        {"agents": ["a", "a"]},
+        {"agents": ["invalid/agent"]},
+        {"timeout_s": 0},
+        {"timeout_s": True},
+        {"timeout_s": 301},
+        {"mount_path": "/home"},
+        {"mount_path": "/run/data"},
+        {"mount_path": "/review/../other"},
+        {"mount_path": "//review"},
+        {"mount_path": "/"},
+        {"claim_name": "task-selected"},
+    ],
+)
+def test_parse_session_volume_invalid_configuration_fails(update: dict[str, object]) -> None:
+    binding = {
+        "config_map": "review-grants",
+        "agents": ["review-agent"],
+        "mount_path": "/review-store",
+        **update,
+    }
+    with pytest.raises(ValueError):
+        parse_sandbox_config(
+            {
+                "provider": "kubernetes",
+                "server_url": "http://server",
+                "kubernetes": {"session_pvc_binding": binding},
+            }
+        )
+
+
+@pytest.mark.parametrize("kind", ["pvc_mounts", "secret_mounts"])
+def test_parse_session_volume_rejects_overlapping_static_mount(kind: str) -> None:
+    mount = {
+        "mount_path": "/review-store/nested",
+        "claim_name" if kind == "pvc_mounts" else "secret_name": "static-volume",
+    }
+    with pytest.raises(ValueError, match="nested"):
+        parse_sandbox_config(
+            {
+                "provider": "kubernetes",
+                "server_url": "http://server",
+                "kubernetes": {
+                    "session_pvc_binding": {
+                        "config_map": "review-grants",
+                        "agents": ["review-agent"],
+                        "mount_path": "/review-store",
+                    },
+                    kind: [mount],
+                },
+            }
+        )
+
+
 def test_parse_kubernetes_pvc_mounts_normalizes_and_reaches_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
