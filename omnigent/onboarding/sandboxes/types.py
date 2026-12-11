@@ -87,6 +87,9 @@ class SandboxCapabilities:
         suspend-time snapshot (dependencies installed, caches warm)
         rather than cold-starting it. Only meaningful alongside
         ``resume_stopped``.
+    :param classifies_runner_by_session: Provider accepts the server-owned
+        ``session_id`` in ``start_host`` as runner metadata. Providers that
+        leave this false never receive the keyword.
     """
 
     cli_bootstrap: bool = False
@@ -101,6 +104,7 @@ class SandboxCapabilities:
     # New fields append at the end to preserve positional-constructor
     # compatibility for out-of-tree providers.
     snapshot_restore: bool = False
+    classifies_runner_by_session: bool = False
 
 
 @dataclass(frozen=True)

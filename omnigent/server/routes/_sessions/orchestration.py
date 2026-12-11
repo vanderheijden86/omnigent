@@ -3770,6 +3770,7 @@ async def _run_managed_wake(
             force=True,
             on_stage=_on_stage,
             agent_name=agent_name,
+            session_id=session_id,
         )
         _publish_sandbox_status(session_id, "connecting")
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)

@@ -55,7 +55,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 import click
 
@@ -141,6 +141,7 @@ _ROLE_VALUE: str = "sandbox-host"
 # agent. The value is the server-resolved agent name verbatim — a join key an
 # operator writes into a policy — never a client-supplied labels spec.
 _AGENT_LABEL: str = "omnigent.ai/agent"
+_SESSION_LABEL: str = "omnigent.ai/session"
 
 # Kubernetes label VALUE grammar: 1–63 chars, starting and ending alphanumeric,
 # with ``-``/``_``/``.`` allowed only in the interior. The agent name is stamped
@@ -584,6 +585,7 @@ def build_job_manifest(
     pvc_mounts: Sequence[Mapping[str, object]] | None = None,
     secret_mounts: Sequence[Mapping[str, object]] | None = None,
     agent_name: str | None = None,
+    session_id: str | None = None,
     backoff_limit: int = _JOB_BACKOFF_LIMIT,
     active_deadline_seconds: int = _JOB_ACTIVE_DEADLINE_S,
     ttl_seconds_after_finished: int = _JOB_TTL_SECONDS_AFTER_FINISHED,
@@ -872,6 +874,10 @@ def build_job_manifest(
                 _AGENT_LABEL,
                 job_name,
             )
+    if session_id is not None:
+        if not session_id or not _is_valid_label_value(session_id):
+            raise ValueError("session_id must be a nonempty Kubernetes label value")
+        labels[_SESSION_LABEL] = session_id
     if runtime_class is not None:
         # Opt-in only: an absent key (not an explicit None/null) keeps the
         # manifest byte-compatible with pre-runtime_class deployments.
@@ -1100,6 +1106,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
             resume_stopped=True,
             programmatic_terminate=True,
             classifies_runner_by_agent=True,
+            classifies_runner_by_session=True,
         )
 
     def __init__(
@@ -1368,6 +1375,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         repo_name: str | None = None,
         host_config: dict[str, object] | None = None,
         agent_name: str | None = None,
+        session_id: str | None = None,
         on_stage: Callable[[str], None] | None = None,
     ) -> str:
         """
@@ -1388,6 +1396,8 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
             stamped as the Job's ``omnigent.ai/agent`` classifier, or ``None`` to
             leave the runner unclassified.
         :param on_stage: Progress observer; invoked with ``"starting"``.
+        :param session_id: Stored conversation identity, echoed exactly on the
+            Job and Pod. Invalid label values fail before resources are created.
         :returns: The absolute in-sandbox workspace path.
         :raises click.ClickException: When creation fails or the host does not
             start in time.
@@ -1432,6 +1442,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
                     pvc_mounts=self._pvc_mounts,
                     secret_mounts=self._secret_mounts,
                     agent_name=agent_name,
+                    session_id=session_id,
                     runtime_class=self._runtime_class,
                 )
                 # Secret before Job so the Pod's secretKeyRef resolves
@@ -1719,7 +1730,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         from urllib3.exceptions import HTTPError
 
         try:
-            log: str = self._load_core().read_namespaced_pod_log(
+            log = self._load_core().read_namespaced_pod_log(
                 pod_name,
                 namespace,
                 container=container,
@@ -1728,7 +1739,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
             )
         except (ApiException, HTTPError):
             return ""
-        return log
+        return cast(str, log)
 
     def _best_effort_delete(self, namespace: str, job_name: str, secret_name: str) -> None:
         """

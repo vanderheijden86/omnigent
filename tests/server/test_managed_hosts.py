@@ -134,6 +134,20 @@ class _ClassifyingFakeSandboxLauncher(FakeSandboxLauncher):
         return super().start_host(sandbox_id, **kwargs)
 
 
+class _SessionClassifyingLauncher(_ClassifyingFakeSandboxLauncher):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.session_ids: list[str | None] = []
+
+    @property
+    def capabilities(self) -> Any:
+        return replace(super().capabilities, classifies_runner_by_session=True)
+
+    def start_host(self, sandbox_id: str, *, session_id: str | None = None, **kwargs: Any) -> str:
+        self.session_ids.append(session_id)
+        return super().start_host(sandbox_id, **kwargs)
+
+
 class _StubAgentStore:
     """Minimal AgentStore stand-in returning crafted agents (or raising)."""
 
@@ -2119,6 +2133,108 @@ async def test_launch_success_registers_host_and_returns_workspace(db_uri: str) 
     assert resolved.host_id == result.host_id
     # Nothing was torn down on the success path.
     assert fake.terminated == []
+
+
+async def test_session_identity_survives_managed_replacement(db_uri: str) -> None:
+    host_store = HostStore(db_uri)
+
+    def register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = _SessionClassifyingLauncher(on_host_start=register)
+    config = _injected_config(fake)
+    first = await launch_managed_host(
+        config=config,
+        owner=_OWNER,
+        host_store=host_store,
+        session_id="session_123",
+        agent_name="code-reviewer",
+    )
+    host = host_store.get_host(first.host_id)
+    assert host is not None
+    await relaunch_managed_host(
+        config=config,
+        host=host,
+        host_store=host_store,
+        session_id="session_123",
+        agent_name="code-reviewer",
+    )
+    assert fake.session_ids == ["session_123", "session_123"]
+    assert fake.agent_names == ["code-reviewer", "code-reviewer"]
+
+
+async def test_session_identity_survives_managed_wake(db_uri: str) -> None:
+    host_store = HostStore(db_uri)
+
+    def register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = _SessionClassifyingLauncher(on_host_start=register, can_resume=True)
+    config = _injected_config(fake)
+    first = await launch_managed_host(
+        config=config,
+        owner=_OWNER,
+        host_store=host_store,
+        session_id="session_123",
+    )
+    host_store.set_offline(first.host_id)
+    await resume_managed_host(first.host_id, host_store, config, session_id="session_123")
+    assert fake.session_ids == ["session_123", "session_123"]
+
+
+@pytest.mark.parametrize("launcher_type", [FakeSandboxLauncher, _ClassifyingFakeSandboxLauncher])
+async def test_session_identity_is_omitted_for_legacy_provider(
+    db_uri: str,
+    launcher_type: type[FakeSandboxLauncher],
+) -> None:
+    host_store = HostStore(db_uri)
+
+    def register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = launcher_type(on_host_start=register)
+    await launch_managed_host(
+        config=_injected_config(fake),
+        owner=_OWNER,
+        host_store=host_store,
+        session_id="session_123",
+        agent_name="code-reviewer",
+    )
+    assert len(fake.host_starts) == 1
+
+
+@pytest.mark.parametrize("relaunch", [False, True])
+async def test_provision_forwards_stored_session_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    relaunch: bool,
+) -> None:
+    from omnigent.server.routes._sessions.helpers import _provision_managed_sandbox
+
+    captured: dict[str, object] = {}
+
+    async def launch(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return SimpleNamespace(host_id="host_1", workspace="/workspace")
+
+    monkeypatch.setattr("omnigent.server.managed_hosts.launch_managed_host", launch)
+    monkeypatch.setattr("omnigent.server.managed_hosts.relaunch_managed_host", launch)
+    result = await _provision_managed_sandbox(
+        session_id="stored_session_1",
+        owner=_OWNER,
+        sandbox_config=SimpleNamespace(),
+        repo=None,
+        tracker=ManagedLaunchTracker(),
+        host_store=SimpleNamespace(),
+        relaunch_host=SimpleNamespace() if relaunch else None,
+    )
+    assert result is not None
+    assert captured["session_id"] == "stored_session_1"
 
 
 async def test_launch_threads_agent_name_only_to_a_classifying_launcher(db_uri: str) -> None:
@@ -4192,6 +4308,7 @@ async def test_run_managed_wake_re_stamps_the_woken_runner(
         agent_id=builtin.id,
     )
     assert captured["agent_name"] == "code-reviewer"
+    assert captured["session_id"] == "conv_1"
 
 
 async def test_run_managed_wake_omits_the_classifier_for_a_session_scoped_impostor(

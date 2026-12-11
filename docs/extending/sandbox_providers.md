@@ -141,6 +141,18 @@ The server resolves the provider through the registry and calls
 `prepare()` → `provision()` → `start_host()` → wait for online registration.
 Each managed sandbox authenticates back with a server-minted per-launch token.
 
+Providers can declare `classifies_runner_by_session=True` to receive the stored
+conversation ID as the `session_id` keyword in `start_host`. Launch, replacement,
+and wake pass the same conversation identity. Providers without this capability
+receive no extra keyword. This identity belongs to the server lifecycle, not to
+an agent specification or caller-supplied session labels.
+
+Kubernetes writes the exact identity to `omnigent.ai/session` on both the Job and
+its Pod template. An absent identity omits the label. An empty or invalid label
+value fails before the token Secret or workload is created. This metadata does
+not grant volume access. Admission policies that use it for authorization must
+also authenticate the workload creator and enforce the permitted volume binding.
+
 `sandbox.reaper` is deployment-wide: configure it next to `provider` or
 `providers`, never inside one provider entry. One configurable loop covers every
 configured provider and dispatches termination through the provider recorded on

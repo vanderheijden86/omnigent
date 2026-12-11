@@ -6,9 +6,10 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -25,6 +26,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -403,9 +405,11 @@ async def _wait_for_managed_binding(
     )
 
 
+@pytest.mark.parametrize("caller_label", [None, "other_session"])
 async def test_managed_session_create_end_to_end(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
+    caller_label: str | None,
 ) -> None:
     """
     ``POST /v1/sessions`` with ``host_type="managed"`` returns
@@ -446,13 +450,30 @@ async def test_managed_session_create_end_to_end(
         )
         host_futures.append(asyncio.wrap_future(future, loop=loop))
 
-    fake = FakeSandboxLauncher(on_host_start=_start_fake_sandbox_host)
+    session_ids: list[str | None] = []
+
+    class SessionLauncher(FakeSandboxLauncher):
+        @property
+        def capabilities(self) -> SandboxCapabilities:
+            return replace(super().capabilities, classifies_runner_by_session=True)
+
+        def start_host(
+            self, sandbox_id: str, *, session_id: str | None = None, **kwargs: Any
+        ) -> str:
+            session_ids.append(session_id)
+            return super().start_host(sandbox_id, **kwargs)
+
+    fake = SessionLauncher(on_host_start=_start_fake_sandbox_host)
     install_fake_modal_launcher(monkeypatch, fake)
 
     agent = await create_test_agent(env.client, name="managed-host-agent")
     resp = await env.client.post(
         "/v1/sessions",
-        json={"agent_id": agent["id"], "host_type": "managed"},
+        json={
+            "agent_id": agent["id"],
+            "host_type": "managed",
+            "labels": {"omnigent.ai/session": caller_label} if caller_label else {},
+        },
     )
     assert resp.status_code == 201, resp.text
     # The non-blocking contract: the create response carries no host
@@ -463,6 +484,8 @@ async def test_managed_session_create_end_to_end(
     # The background launch binds the session row: sandbox host,
     # sandbox workspace, and a token-bound runner.
     conv = await _wait_for_managed_binding(env, session_id)
+    assert session_ids == [session_id]
+    assert session_id != caller_label
     # Keep the fake hosts' tunnels alive (referenced) for the rest of
     # the test — the host store flips them offline if they drop.
     tunnels = [await future for future in host_futures]

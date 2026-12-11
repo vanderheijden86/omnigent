@@ -410,6 +410,18 @@ def test_build_job_manifest_stamps_agent_label_alongside_reserved_pair() -> None
     }
 
 
+def test_build_job_manifest_stamps_session_identity_on_job_and_pod() -> None:
+    manifest = build_job_manifest(**_MANIFEST_KW, session_id="session_ABC-123")
+    assert manifest["metadata"]["labels"]["omnigent.ai/session"] == "session_ABC-123"
+    assert manifest["spec"]["template"]["metadata"]["labels"] == manifest["metadata"]["labels"]
+
+
+@pytest.mark.parametrize("session_id", ["", "a" * 64, "a/b", "a b", "-session"])
+def test_build_job_manifest_rejects_invalid_session_identity(session_id: str) -> None:
+    with pytest.raises(ValueError, match="session_id"):
+        build_job_manifest(**_MANIFEST_KW, session_id=session_id)
+
+
 def test_build_job_manifest_echoes_valid_agent_name_verbatim() -> None:
     """The label value equals the agent name exactly — case, dots, and underscores
     are all valid label characters, so a valid name is never rewritten."""
@@ -835,10 +847,29 @@ def test_launch_host_threads_agent_label_into_the_job(
         host_name="managed-1",
         server_url="http://srv.example.com",
         agent_name="research-agent",
+        session_id="session_123",
     )
     labels = batch.created_jobs[0]["metadata"]["labels"]
     assert labels["omnigent.ai/agent"] == "research-agent"
+    assert labels["omnigent.ai/session"] == "session_123"
     assert labels["app.kubernetes.io/managed-by"] == "omnigent"
+
+
+def test_invalid_session_identity_creates_no_kubernetes_resources(
+    fake_clients: tuple[_FakeCore, _FakeBatch],
+) -> None:
+    core, batch = fake_clients
+    with pytest.raises(ValueError, match="session_id"):
+        _launcher().start_host(
+            "omnigent-job-1",
+            token=_TOKEN,
+            host_id="host_1",
+            host_name="managed-1",
+            server_url="http://srv.example.com",
+            session_id="invalid/session",
+        )
+    assert core.created_secrets == []
+    assert batch.created_jobs == []
 
 
 def test_launch_host_without_agent_label_keeps_reserved_labels(

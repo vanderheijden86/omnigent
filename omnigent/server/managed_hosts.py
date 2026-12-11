@@ -2931,6 +2931,7 @@ async def launch_managed_host(
     repo: RepoWorkspace | None = None,
     provider: str | None = None,
     agent_name: str | None = None,
+    session_id: str | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> ManagedHostLaunch:
     """
@@ -2962,6 +2963,8 @@ async def launch_managed_host(
     :param provider: Which configured provider to launch on, e.g.
         ``"modal"``. ``None`` takes the deployment's default (first)
         provider — what a request that names none gets.
+    :param session_id: Stored conversation identity for providers that declare
+        ``classifies_runner_by_session``. Never sourced from request labels.
     :param agent_name: Server-resolved built-in agent name the session runs,
         stamped as the runner Pod's ``omnigent.ai/agent`` classifier by
         providers that declare ``classifies_runner_by_agent`` (Kubernetes),
@@ -3003,6 +3006,7 @@ async def launch_managed_host(
         sandbox_id=sandbox_id,
         repo=repo,
         agent_name=agent_name,
+        session_id=session_id,
         on_stage=on_stage,
     )
     return ManagedHostLaunch(host_id=host_id, workspace=workspace)
@@ -3015,6 +3019,7 @@ async def relaunch_managed_host(
     host_store: HostStore,
     repo: RepoWorkspace | None = None,
     agent_name: str | None = None,
+    session_id: str | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> ManagedHostLaunch:
     """
@@ -3042,6 +3047,8 @@ async def relaunch_managed_host(
     :param host_store: Persistent host registrations.
     :param repo: Repository to re-clone as the workspace, or ``None``
         for an empty workspace.
+    :param session_id: Stored conversation identity for providers that declare
+        ``classifies_runner_by_session``. Never sourced from request labels.
     :param agent_name: Server-resolved built-in agent name the session runs,
         re-stamped as the new runner Pod's ``omnigent.ai/agent`` classifier
         (Kubernetes only), or ``None`` to leave it unstamped.
@@ -3089,6 +3096,7 @@ async def relaunch_managed_host(
             sandbox_id=sandbox_id,
             repo=repo,
             agent_name=agent_name,
+            session_id=session_id,
             on_stage=on_stage,
             keep_host_on_failure=True,
         )
@@ -3113,18 +3121,17 @@ async def _start_sandbox_host(
     repo_name: str | None,
     host_config: dict[str, object] | None,
     agent_name: str | None = None,
+    session_id: str | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> str:
     """Start a host without sending absent optional arguments to legacy launchers."""
-    # Gated on the capability, not on the value: start_host is side-effecting and
-    # non-idempotent, so we never probe the signature by passing then retrying.
-    # `agent_name` is declared on the classifying launcher's `start_host` alone,
-    # so the abstract signature does not carry it and the call is cast: the
-    # capability is the runtime guarantee the static type cannot express. A
-    # launcher declaring it is in-tree and current, so it also takes
-    # `host_config`/`on_stage`, keeping the legacy-omission fan-out below
-    # one-dimensional.
+    # Startup is non-idempotent, so capabilities gate keywords without retrying.
+    classifiers: dict[str, str] = {}
     if agent_name is not None and launcher.capabilities.classifies_runner_by_agent:
+        classifiers["agent_name"] = agent_name
+    if session_id is not None and launcher.capabilities.classifies_runner_by_session:
+        classifiers["session_id"] = session_id
+    if classifiers:
         start_classified = cast(Callable[..., str], launcher.start_host)
         return await asyncio.to_thread(
             start_classified,
@@ -3138,7 +3145,7 @@ async def _start_sandbox_host(
             repo_name=repo_name,
             host_config=host_config,
             on_stage=on_stage,
-            agent_name=agent_name,
+            **classifiers,
         )
     if host_config is None and on_stage is None:
         return await asyncio.to_thread(
@@ -3204,6 +3211,7 @@ async def _register_and_start_host(
     sandbox_id: str,
     repo: RepoWorkspace | None = None,
     agent_name: str | None = None,
+    session_id: str | None = None,
     on_stage: Callable[[str], None] | None = None,
     keep_host_on_failure: bool = False,
 ) -> str:
@@ -3231,6 +3239,8 @@ async def _register_and_start_host(
     :param sandbox_id: The provisioned sandbox, e.g. ``"sb-a1b2c3"``.
     :param repo: Repository to clone as the workspace, or ``None``
         for an empty workspace.
+    :param session_id: Stored conversation identity for providers that declare
+        ``classifies_runner_by_session``. Never sourced from request labels.
     :param agent_name: Server-resolved built-in agent name the session runs,
         forwarded to ``start_host`` only for launchers that declare
         ``classifies_runner_by_agent`` (Kubernetes stamps it as the runner
@@ -3274,6 +3284,7 @@ async def _register_and_start_host(
             repo_name=repo.repo_name if repo is not None else None,
             host_config=config.host_config,
             agent_name=agent_name,
+            session_id=session_id,
             on_stage=on_stage,
         )
         await _wait_for_host_online(host_store, host_id)
@@ -3429,6 +3440,7 @@ async def resume_managed_host(
     force: bool = False,
     on_stage: Callable[[str], None] | None = None,
     agent_name: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     """
     Wake a dormant managed host so a session bound to it can run again.
@@ -3464,6 +3476,8 @@ async def resume_managed_host(
         exactly like a fresh launch (:func:`_register_and_start_host`) — without it a
         wake shows a single frozen ``"provisioning"`` band for its whole
         duration. ``None`` disables progress reporting.
+    :param session_id: Stored conversation identity for providers that declare
+        ``classifies_runner_by_session``. Never sourced from request labels.
     :param agent_name: Built-in agent classifier to re-stamp on the woken
         runner, or ``None`` to leave it unstamped. A wake rebuilds the runner
         from scratch, so the classifier is not carried over by the resume: the
@@ -3526,6 +3540,7 @@ async def resume_managed_host(
                 host_config=entry.host_config,
                 on_stage=on_stage,
                 agent_name=agent_name,
+                session_id=session_id,
             )
             await _wait_for_host_online(host_store, host.host_id)
         except Exception as exc:
