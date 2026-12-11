@@ -1391,6 +1391,12 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         """
         return _new_pod_name(name)
 
+    def requires_session_scope(self, agent_name: str | None) -> bool:
+        return (
+            self._session_pvc_binding is not None
+            and agent_name in self._session_pvc_binding.agents
+        )
+
     def _session_volume_mounts(
         self,
         namespace: str,

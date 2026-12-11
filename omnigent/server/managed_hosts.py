@@ -2992,6 +2992,7 @@ async def launch_managed_host(
     """
     entry = _select_provider_config(config, provider)
     launcher = entry.launcher_factory()
+    _managed_host_scope(launcher, agent_name, session_id)
     host_id = uuid.uuid4().hex
     # Visible label in the host picker; (owner, name) is the hosts
     # table PK, so embed the host_id's leading hex for uniqueness
@@ -3081,6 +3082,12 @@ async def relaunch_managed_host(
     # Stay on the host's provider so the new generation is armed with ITS
     # token TTL, not the deployment default's.
     entry = config.recorded(host.sandbox_provider)
+    if host.scope_session_id is not None:
+        agent_name, session_id = host.scope_agent_name, host.scope_session_id
+        if not launcher.requires_session_scope(agent_name):
+            raise HTTPException(
+                status_code=409, detail="managed host session scope is not configured"
+            )
     # The old generation is normally already dead (that is why we are
     # here), but terminate defensively so a transient tunnel outage
     # can never leave two live sandboxes claiming one host identity.
@@ -3115,6 +3122,20 @@ async def relaunch_managed_host(
             detail=f"managed sandbox relaunch conflicted with pending cleanup: {exc}",
         ) from exc
     return ManagedHostLaunch(host_id=host.host_id, workspace=workspace)
+
+
+def _managed_host_scope(
+    launcher: SandboxHostLauncher,
+    agent_name: str | None,
+    session_id: str | None,
+) -> tuple[str | None, str | None]:
+    if not launcher.requires_session_scope(agent_name):
+        return None, None
+    if session_id is None or not re.fullmatch(r"[a-f0-9]{32}", session_id):
+        raise HTTPException(
+            status_code=400, detail="managed host session scope requires a stored session identity"
+        )
+    return session_id, agent_name
 
 
 async def _start_sandbox_host(
@@ -3265,6 +3286,7 @@ async def _register_and_start_host(
         registration fails.
     """
     token = secrets.token_urlsafe(32)
+    scope_session_id, scope_agent_name = _managed_host_scope(launcher, agent_name, session_id)
     record = await asyncio.to_thread(
         host_store.register_managed_host,
         host_id=host_id,
@@ -3274,6 +3296,8 @@ async def _register_and_start_host(
         provider=launcher.provider,
         sandbox_id=sandbox_id,
         token_expires_at=now_epoch() + config.token_ttl_s,
+        scope_session_id=scope_session_id,
+        scope_agent_name=scope_agent_name,
     )
     try:
         # Uniform across providers: provision() fixed the sandbox id and the
@@ -3516,6 +3540,12 @@ async def resume_managed_host(
         if launcher is None or not launcher.capabilities.resume_stopped or host.sandbox_id is None:
             return
         entry = config.recorded(host.sandbox_provider)
+        if host.scope_session_id is not None:
+            agent_name, session_id = host.scope_agent_name, host.scope_session_id
+            if not launcher.requires_session_scope(agent_name):
+                raise HTTPException(
+                    status_code=409, detail="managed host session scope is not configured"
+                )
         sandbox_id = host.sandbox_id
         token = secrets.token_urlsafe(32)
         armed = await asyncio.to_thread(

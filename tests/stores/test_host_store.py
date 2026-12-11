@@ -27,6 +27,66 @@ def host_store(db_uri: str) -> HostStore:
     return HostStore(db_uri)
 
 
+def test_managed_session_scope_is_durable_and_cannot_be_reassigned(host_store: HostStore) -> None:
+    arguments = {
+        "host_id": "a" * 32,
+        "name": "review",
+        "user_id": "owner@example.invalid",
+        "token": "first-token",
+        "provider": "kubernetes",
+        "sandbox_id": "first-job",
+        "token_expires_at": now_epoch() + 60,
+        "scope_session_id": "b" * 32,
+        "scope_agent_name": "review-agent",
+    }
+    first = host_store.register_managed_host(**arguments)
+    assert first.scope_session_id == "b" * 32
+    assert first.scope_agent_name == "review-agent"
+    replacement = host_store.register_managed_host(
+        **{**arguments, "token": "second-token", "sandbox_id": "second-job"}
+    )
+    assert replacement.scope_session_id == first.scope_session_id
+    assert replacement.scope_agent_name == first.scope_agent_name
+    for fields in (
+        {"scope_session_id": "c" * 32},
+        {"scope_agent_name": "other-agent"},
+        {"scope_session_id": None, "scope_agent_name": None},
+    ):
+        with pytest.raises(ValueError, match="session scope"):
+            host_store.register_managed_host(**{**arguments, **fields})
+    assert host_store.resolve_launch_token(first.host_id, "second-token") is not None
+    assert host_store.resolve_launch_token(first.host_id, "first-token") is None
+    host_store.revoke_launch_token(first.host_id)
+    retained = host_store.get_host(first.host_id)
+    assert retained is not None
+    assert (retained.scope_session_id, retained.scope_agent_name) == ("b" * 32, "review-agent")
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"scope_session_id": "b" * 32},
+        {"scope_agent_name": "review-agent"},
+        {"scope_session_id": "forged", "scope_agent_name": "review-agent"},
+    ],
+)
+def test_invalid_managed_scope_creates_no_host(
+    host_store: HostStore, scope: dict[str, str]
+) -> None:
+    with pytest.raises(ValueError, match="session scope"):
+        host_store.register_managed_host(
+            host_id="a" * 32,
+            name="review",
+            user_id="owner@example.invalid",
+            token="token",
+            provider="kubernetes",
+            sandbox_id="job",
+            token_expires_at=now_epoch() + 60,
+            **scope,
+        )
+    assert host_store.get_host("a" * 32) is None
+
+
 def _set_updated_at(db_uri: str, host_id: str, value: int) -> None:
     """Force a host row's ``updated_at`` to an exact epoch value.
 

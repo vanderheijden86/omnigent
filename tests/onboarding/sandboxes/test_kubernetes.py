@@ -927,6 +927,14 @@ def _start_with_session(launcher: KubernetesSandboxLauncher, agent: str = "revie
     )
 
 
+def test_only_grant_required_agents_need_durable_session_scope() -> None:
+    launcher = _session_volume_launcher()
+    assert launcher.requires_session_scope("review-agent")
+    assert not launcher.requires_session_scope("ordinary-agent")
+    assert not launcher.requires_session_scope(None)
+    assert not _launcher().requires_session_scope("review-agent")
+
+
 def _grant(**updates: str) -> dict[str, dict[str, str]]:
     data = {
         "session_123.agent": "review-agent",

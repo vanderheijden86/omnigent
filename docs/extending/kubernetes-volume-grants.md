@@ -74,6 +74,16 @@ retained claim only through a new platform-authorized record. Never derive that
 authorization from task text, caller labels or a claim name supplied by an agent.
 Keep one writer for the run and observe the previous Pod gone before replacement.
 
+Managed hosts persist the provisioning session and built-in agent as an immutable
+pair when the provider requires a session volume. Child-triggered replacement and
+wake use that pair. Removing the required-agent configuration refuses recovery
+before changing provider resources or re-arming credentials. Existing ordinary
+hosts remain unscoped. The paired columns require the managed-host scope migration.
+
+The durable pair preserves provisioning identity. It does not by itself confine
+HTTP attachments or owner credentials. Those authorization boundaries must also
+pass before a deployment enables review volumes.
+
 ## Platform obligations
 
 Use a custom resource for admission parameters. Kubernetes issue

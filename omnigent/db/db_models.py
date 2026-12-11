@@ -1320,6 +1320,9 @@ class SqlHost(OmnigentBase):
         active host generation and awaiting successful provider termination.
         A fresh generation may be registered in ``sandbox_id`` while this
         cleanup remains pending.
+    :param scope_session_id: Immutable provisioning session for a managed host
+        whose resources belong to one session. ``NULL`` for ordinary hosts.
+    :param scope_agent_name: Built-in identity paired with the scope session.
     :param configured_harnesses: JSON-encoded per-harness readiness map
         reported in the host's last ``host.hello`` frame, e.g.
         ``'{"claude-sdk": true, "codex": false}'``. ``NULL`` when the
@@ -1354,6 +1357,8 @@ class SqlHost(OmnigentBase):
     sandbox_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     sandbox_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     terminating_sandbox_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    scope_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    scope_agent_name: Mapped[str | None] = mapped_column(String(63), nullable=True)
     # Opaque; never SQL-filtered — stored compressed (CompressedText).
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
 
@@ -1361,6 +1366,12 @@ class SqlHost(OmnigentBase):
         CheckConstraint(
             "status IN (1, 2)",
             name="ck_hosts_status",
+        ),
+        CheckConstraint(
+            "(scope_session_id IS NULL AND scope_agent_name IS NULL) OR "
+            "(scope_session_id IS NOT NULL AND scope_agent_name IS NOT NULL "
+            "AND sandbox_provider IS NOT NULL)",
+            name="ck_hosts_session_scope",
         ),
         # (workspace_id, user_id, name) was the old PK; keep it unique so the
         # upsert-on-connect logic (look up by user_id+name to detect host_id

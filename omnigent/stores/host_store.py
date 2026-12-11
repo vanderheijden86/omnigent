@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import cast
 
@@ -82,6 +83,10 @@ class Host:
         ``{"claude-sdk": True, "codex": False}``. ``None`` when the
         host has never reported it (older host build) — unknown, not
         "nothing configured".
+    :param scope_session_id: Provisioning session for a host with session-owned
+        resources. Immutable across generations. ``None`` for ordinary hosts.
+    :param scope_agent_name: Built-in agent that owns the session grant, paired
+        with ``scope_session_id`` so child-triggered recovery uses that grant.
     """
 
     host_id: str
@@ -94,6 +99,8 @@ class Host:
     sandbox_id: str | None = None
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     terminating_sandbox_id: str | None = None
+    scope_session_id: str | None = None
+    scope_agent_name: str | None = None
 
 
 def host_is_live(host: Host, now: int | None = None) -> bool:
@@ -162,6 +169,8 @@ def _row_to_host(row: SqlHost) -> Host:
         sandbox_provider=row.sandbox_provider,
         sandbox_id=row.sandbox_id,
         terminating_sandbox_id=row.terminating_sandbox_id,
+        scope_session_id=row.scope_session_id,
+        scope_agent_name=row.scope_agent_name,
         configured_harnesses=_parse_configured_harnesses(row.configured_harnesses),
     )
 
@@ -759,6 +768,8 @@ class HostStore:
         provider: str,
         sandbox_id: str,
         token_expires_at: int,
+        scope_session_id: str | None = None,
+        scope_agent_name: str | None = None,
     ) -> Host:
         """
         Pre-register a server-managed sandbox host with its credential.
@@ -791,11 +802,23 @@ class HostStore:
             ``"sb-a1b2c3"``.
         :param token_expires_at: Unix epoch seconds after which the
             token no longer authenticates.
+        :param scope_session_id: Stored provisioning session for a restricted
+            host, or ``None`` for an ordinary host. Cannot change on relaunch.
+        :param scope_agent_name: Built-in grant identity paired with the session.
         :returns: The registered :class:`Host`.
         :raises ValueError: If a row for *host_id* belongs to another user,
             changes provider while cleanup is pending, or tries to re-arm the
             exact sandbox id still awaiting termination.
         """
+        if (scope_session_id is None) != (scope_agent_name is None) or (
+            scope_session_id is not None
+            and (
+                not re.fullmatch(r"[a-f0-9]{32}", scope_session_id)
+                or not scope_agent_name
+                or len(scope_agent_name) > 63
+            )
+        ):
+            raise ValueError("managed host session scope requires a stored session and agent")
         now = now_epoch()
         token_hash = hash_host_launch_token(token)
         with self._session("register_managed_host") as session:
@@ -805,6 +828,11 @@ class HostStore:
                 .with_for_update()
             ).scalar_one_or_none()
             if existing is not None:
+                if (existing.scope_session_id, existing.scope_agent_name) != (
+                    scope_session_id,
+                    scope_agent_name,
+                ):
+                    raise ValueError("managed host session scope cannot change")
                 if existing.user_id != user_id:
                     # Fail closed (W2-class boundary): re-crediting a host
                     # row hands its launch token holder the row owner's
@@ -845,6 +873,8 @@ class HostStore:
                 token_expires_at=token_expires_at,
                 sandbox_provider=provider,
                 sandbox_id=sandbox_id,
+                scope_session_id=scope_session_id,
+                scope_agent_name=scope_agent_name,
             )
             session.add(row)
             return _row_to_host(row)

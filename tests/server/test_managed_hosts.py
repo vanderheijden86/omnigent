@@ -2279,6 +2279,97 @@ async def test_session_identity_survives_managed_wake(db_uri: str) -> None:
     assert fake.session_ids == ["session_123", "session_123"]
 
 
+class _ScopedSessionLauncher(_SessionClassifyingLauncher):
+    scope_enabled = True
+
+    def requires_session_scope(self, agent_name: str | None) -> bool:
+        return self.scope_enabled and agent_name == "review-agent"
+
+
+async def test_scoped_host_recovery_uses_provisioning_identity_for_child_caller(
+    db_uri: str,
+) -> None:
+    host_store = HostStore(db_uri)
+    root_session = uuid.uuid4().hex
+
+    def register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = _ScopedSessionLauncher(on_host_start=register, can_resume=True)
+    config = _injected_config(fake)
+    first = await launch_managed_host(
+        config=config,
+        owner=_OWNER,
+        host_store=host_store,
+        agent_name="review-agent",
+        session_id=root_session,
+    )
+    host = host_store.get_host(first.host_id)
+    assert host is not None
+    assert (host.scope_session_id, host.scope_agent_name) == (root_session, "review-agent")
+    await relaunch_managed_host(
+        config=config,
+        host=host,
+        host_store=host_store,
+        agent_name="child-agent",
+        session_id=uuid.uuid4().hex,
+    )
+    host_store.set_offline(first.host_id)
+    await resume_managed_host(
+        first.host_id, host_store, config, agent_name="child-agent", session_id=uuid.uuid4().hex
+    )
+    assert fake.session_ids == [root_session] * 3
+    assert fake.agent_names == ["review-agent"] * 3
+
+
+async def test_scope_config_removal_refuses_recovery_before_provider_effects(db_uri: str) -> None:
+    host_store = HostStore(db_uri)
+
+    def register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = _ScopedSessionLauncher(on_host_start=register, can_resume=True)
+    config = _injected_config(fake)
+    first = await launch_managed_host(
+        config=config,
+        owner=_OWNER,
+        host_store=host_store,
+        agent_name="review-agent",
+        session_id=uuid.uuid4().hex,
+    )
+    host = host_store.get_host(first.host_id)
+    assert host is not None
+    fake.scope_enabled = False
+    with pytest.raises(HTTPException, match="session scope"):
+        await relaunch_managed_host(config=config, host=host, host_store=host_store)
+    host_store.set_offline(first.host_id)
+    with pytest.raises(HTTPException, match="session scope"):
+        await resume_managed_host(first.host_id, host_store, config)
+    assert fake.terminated == []
+    assert len(fake.host_starts) == 1
+
+
+@pytest.mark.parametrize("session_id", [None, "caller-selected"])
+async def test_scoped_host_requires_stored_identity_before_provision(
+    db_uri: str, session_id: str | None
+) -> None:
+    fake = _ScopedSessionLauncher()
+    with pytest.raises(HTTPException, match="stored session identity"):
+        await launch_managed_host(
+            config=_injected_config(fake),
+            owner=_OWNER,
+            host_store=HostStore(db_uri),
+            agent_name="review-agent",
+            session_id=session_id,
+        )
+    assert not fake.prepared
+    assert not fake.host_starts
+
+
 @pytest.mark.parametrize("launcher_type", [FakeSandboxLauncher, _ClassifyingFakeSandboxLauncher])
 async def test_session_identity_is_omitted_for_legacy_provider(
     db_uri: str,

@@ -814,6 +814,10 @@ class SandboxHostLauncher(SandboxLifecycle):
         """Bind credentials needed for background cleanup in one workspace."""
         return nullcontext()
 
+    def requires_session_scope(self, agent_name: str | None) -> bool:
+        """Whether this agent's host must retain its provisioning session identity."""
+        return False
+
     @abstractmethod
     def start_host(
         self,
