@@ -33,7 +33,10 @@ class SessionPvcBinding(BaseModel):
     """One fixed mount whose claim is selected by a platform-owned registry."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    config_map: str = Field(min_length=1, max_length=253, pattern=f"^{DNS_SUBDOMAIN}$")
+    registry_name: str = Field(min_length=1, max_length=253, pattern=f"^{DNS_SUBDOMAIN}$")
+    registry_group: str = Field(min_length=1, max_length=253, pattern=f"^{DNS_SUBDOMAIN}$")
+    registry_version: str = Field(min_length=1, max_length=63, pattern=r"^[a-z][a-z0-9]*$")
+    registry_resource: str = Field(min_length=1, max_length=63, pattern=r"^[a-z][a-z0-9]*$")
     agents: tuple[str, ...] = Field(min_length=1)
     mount_path: str
     timeout_s: int = Field(default=60, strict=True, ge=1, le=300)

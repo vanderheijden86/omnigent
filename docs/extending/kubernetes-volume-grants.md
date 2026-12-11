@@ -1,7 +1,7 @@
 # Session volume grants
 
 The Kubernetes provider can resolve one writable claim from a platform-owned
-ConfigMap for selected built-in agents. It waits before creating the host token
+custom resource for selected built-in agents. It waits before creating the host token
 Secret or Runner workload. Ordinary agents retain their configured static mounts.
 
 This provider feature is not an admission boundary. Enable it only with platform
@@ -18,7 +18,10 @@ sandbox:
   kubernetes:
     namespace: omnigent-sandboxes
     session_pvc_binding:
-      config_map: review-volume-grants
+      registry_name: review-volume-grants
+      registry_group: review.omnigent.ai
+      registry_version: v1alpha1
+      registry_resource: sessionvolumegrants
       agents: [review-project-agent]
       mount_path: /review-store
       timeout_s: 60
@@ -30,12 +33,21 @@ receive no classifier and no session volume. The mount path is deployment-owned,
 must not overlap static PVC or Secret mounts, and cannot shadow image directories.
 The timeout is an integer from 1 to 300 seconds, with a default of 60.
 
+The platform installs the registry CRD. The provider reads its top-level `data`
+map through the configured group, version, resource and name. These values come
+from deployment configuration, never a session request.
+
 ## Grant record
 
-The ConfigMap lives in the Runner namespace. For a stored session ID of
+The custom resource lives in the Runner namespace. For a stored session ID of
 `0123456789abcdef0123456789abcdef`, its data contains these three entries:
 
 ```yaml
+apiVersion: review.omnigent.ai/v1alpha1
+kind: SessionVolumeGrants
+metadata:
+  name: review-volume-grants
+  namespace: omnigent-sandboxes
 data:
   0123456789abcdef0123456789abcdef.agent: review-project-agent
   0123456789abcdef0123456789abcdef.claim: review-run-one
@@ -43,7 +55,7 @@ data:
 ```
 
 The platform creates the claim first and reads its actual UID. It writes all three
-entries atomically using the ConfigMap resourceVersion as a compare-and-swap
+entries atomically using the custom resource resourceVersion as a compare-and-swap
 condition. The provider checks the exact agent, claim name and live PVC UID. It
 rejects a partial record, a different agent, a replaced claim or a deleting claim.
 It also stamps `omnigent.ai/session-volume-uid` on the Job and Pod template so
@@ -53,7 +65,7 @@ admission can compare the resolved UID against the current grant.
 
 Session creation returns its stored ID while provisioning runs in the background.
 The trusted dispatcher can then request the platform grant. An absent record,
-missing ConfigMap or missing claim waits only until the configured deadline.
+missing custom resource or missing claim waits only until the configured deadline.
 Transient API failures retry within that same deadline. Authorization failures
 fail immediately. No token Secret or Runner Job exists while the provider waits.
 
@@ -64,7 +76,14 @@ Keep one writer for the run and observe the previous Pod gone before replacement
 
 ## Platform obligations
 
-The server needs `get` on the named ConfigMap and on relevant claims. It does not
+Use a custom resource for admission parameters. Kubernetes issue
+[#133827](https://github.com/kubernetes/kubernetes/issues/133827) records stale
+ConfigMap parameter caches after policy removal and recreation. Local Kubernetes
+1.33.6 reproduced this failure. A stale authorization cache is unsuitable for
+grant revocation. Test policy reinstallation and subsequent grant changes.
+
+
+The server needs `get` on the named custom resource and on relevant claims. It does not
 need permission to create or change those resources. Only the trusted platform
 writer may change grants. Admission must enforce the same session, built-in agent,
 claim, UID and fixed mount path for both Runner Jobs and their Pods. It must also

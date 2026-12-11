@@ -983,7 +983,10 @@ def test_parse_session_volume_configuration_reaches_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     raw_binding = {
-        "config_map": "review-grants",
+        "registry_name": "review-grants",
+        "registry_group": "review.omnigent.ai",
+        "registry_version": "v1alpha1",
+        "registry_resource": "sessionvolumegrants",
         "agents": ["review-agent"],
         "mount_path": "/review-store",
     }
@@ -1008,7 +1011,7 @@ def test_parse_session_volume_configuration_reaches_launcher(
 @pytest.mark.parametrize(
     "update",
     [
-        {"config_map": "../other"},
+        {"registry_name": "../other"},
         {"agents": []},
         {"agents": ["a", "a"]},
         {"agents": ["invalid/agent"]},
@@ -1025,7 +1028,10 @@ def test_parse_session_volume_configuration_reaches_launcher(
 )
 def test_parse_session_volume_invalid_configuration_fails(update: dict[str, object]) -> None:
     binding = {
-        "config_map": "review-grants",
+        "registry_name": "review-grants",
+        "registry_group": "review.omnigent.ai",
+        "registry_version": "v1alpha1",
+        "registry_resource": "sessionvolumegrants",
         "agents": ["review-agent"],
         "mount_path": "/review-store",
         **update,
@@ -1053,7 +1059,10 @@ def test_parse_session_volume_rejects_overlapping_static_mount(kind: str) -> Non
                 "server_url": "http://server",
                 "kubernetes": {
                     "session_pvc_binding": {
-                        "config_map": "review-grants",
+                        "registry_name": "review-grants",
+                        "registry_group": "review.omnigent.ai",
+                        "registry_version": "v1alpha1",
+                        "registry_resource": "sessionvolumegrants",
                         "agents": ["review-agent"],
                         "mount_path": "/review-store",
                     },

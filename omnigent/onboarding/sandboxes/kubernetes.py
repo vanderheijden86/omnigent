@@ -1165,6 +1165,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         self._runtime_class = runtime_class
         self._core: k8s_client.CoreV1Api | None = None
         self._batch: k8s_client.BatchV1Api | None = None
+        self._custom: k8s_client.CustomObjectsApi | None = None
         self._api_client: k8s_client.ApiClient | None = None
 
     # ── config / clients ────────────────────────────────────
@@ -1218,6 +1219,15 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         _, batch = self._load_clients()
         return batch
 
+    def _load_custom(self) -> k8s_client.CustomObjectsApi:
+        """Use the shared client so grant reads retain its timeout and retry policy."""
+        from kubernetes import client
+
+        self._load_clients()
+        if self._custom is None:
+            self._custom = client.CustomObjectsApi(self._api_client)
+        return self._custom
+
     def _close_clients(self) -> None:
         """
         Close the cached ``ApiClient`` (its urllib3 ``PoolManager``) and drop
@@ -1227,6 +1237,7 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
         self._api_client = None
         self._core = None
         self._batch = None
+        self._custom = None
         if api_client is not None:
             with contextlib.suppress(Exception):
                 api_client.close()
@@ -1407,15 +1418,19 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
 
         while True:
             try:
-                registry = cast(
-                    "k8s_client.V1ConfigMap",
-                    core.read_namespaced_config_map(
-                        binding.config_map,
-                        namespace,
-                        _request_timeout=request_timeout(),
-                    ),
+                registry = self._load_custom().get_namespaced_custom_object(
+                    group=binding.registry_group,
+                    version=binding.registry_version,
+                    namespace=namespace,
+                    plural=binding.registry_resource,
+                    name=binding.registry_name,
+                    _request_timeout=request_timeout(),
                 )
-                data = registry.data or {}
+                if not isinstance(registry, dict) or not isinstance(
+                    registry.get("data", {}), dict
+                ):
+                    raise click.ClickException("invalid session volume registry")
+                data = registry.get("data", {})
                 keys = [f"{session_id}.{suffix}" for suffix in ("agent", "claim", "uid")]
                 if any(key in data for key in keys):
                     agent, claim, uid = (data.get(key) for key in keys)

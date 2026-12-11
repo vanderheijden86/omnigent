@@ -47,9 +47,13 @@ def main() -> None:
     if context != "k3d-local-mac-k3s":
         raise SystemExit(f"refusing non-test context: {context}")
     namespace = f"review-volume-proof-{uuid.uuid4().hex[:12]}"
+    group = namespace + ".test.omnigent.ai"
+    registry_resource = "sessionvolumegrants"
+    crd_name = registry_resource + "." + group
     session_id = uuid.uuid4().hex
     passed = 0
     namespace_uid: str | None = None
+    crd_uid: str | None = None
 
     def expired(_signal: int, _frame: object) -> None:
         raise TimeoutError("session volume proof exceeded 360 seconds")
@@ -73,7 +77,7 @@ def main() -> None:
             "-f",
             "-",
             body={
-                "apiVersion": "v1",
+                "apiVersion": f"{group}/v1alpha1" if kind == "SessionVolumeGrants" else "v1",
                 "kind": kind,
                 "metadata": {"name": name, "namespace": namespace},
                 **fields,
@@ -113,7 +117,10 @@ def main() -> None:
             },
             pod_ready_timeout_s=100,
             session_pvc_binding={
-                "config_map": "grants",
+                "registry_name": "grants",
+                "registry_group": group,
+                "registry_version": "v1alpha1",
+                "registry_resource": registry_resource,
                 "agents": ["review-proof-agent"],
                 "mount_path": "/review-store",
                 "timeout_s": timeout_s,
@@ -150,6 +157,49 @@ def main() -> None:
         )
         namespace_uid = created["metadata"]["uid"]
         print(f"Test namespace: {namespace}", flush=True)
+        definition = json.loads(
+            kubectl(
+                "create",
+                "-f",
+                "-",
+                "-o",
+                "json",
+                body={
+                    "apiVersion": "apiextensions.k8s.io/v1",
+                    "kind": "CustomResourceDefinition",
+                    "metadata": {"name": crd_name},
+                    "spec": {
+                        "group": group,
+                        "scope": "Namespaced",
+                        "names": {
+                            "plural": registry_resource,
+                            "singular": "sessionvolumegrant",
+                            "kind": "SessionVolumeGrants",
+                        },
+                        "versions": [
+                            {
+                                "name": "v1alpha1",
+                                "served": True,
+                                "storage": True,
+                                "schema": {
+                                    "openAPIV3Schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "data": {
+                                                "type": "object",
+                                                "additionalProperties": {"type": "string"},
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        crd_uid = definition["metadata"]["uid"]
+        kubectl("wait", "--for=condition=Established", f"crd/{crd_name}", "--timeout=20s")
         apply("ServiceAccount", "runner", automountServiceAccountToken=False)
         apply(
             "ResourceQuota",
@@ -171,7 +221,7 @@ def main() -> None:
             f"{session_id}.claim": "review-one",
             f"{session_id}.uid": claim_uid,
         }
-        apply("ConfigMap", "grants", data=grant)
+        apply("SessionVolumeGrants", "grants", data=grant)
 
         first = launcher()
         job_one = start(first)
@@ -249,7 +299,7 @@ def main() -> None:
                 "replaced",
             ),
         ]:
-            apply("ConfigMap", "grants", data=data)
+            apply("SessionVolumeGrants", "grants", data=data)
             try:
                 start(launcher(timeout_s=2))
             except click.ClickException as exc:
@@ -268,7 +318,7 @@ def main() -> None:
         print(f"=== session-volumes DONE pass={passed} fail=1 skip=0 ===", flush=True)
         raise
     finally:
-        signal.alarm(0)
+        signal.alarm(90)
         if namespace_uid is not None:
             cfg = client.Configuration()
             config.load_kube_config(config_file=kubeconfig, client_configuration=cfg)
@@ -282,6 +332,20 @@ def main() -> None:
                     _request_timeout=10,
                 )
             kubectl("wait", "--for=delete", f"namespace/{namespace}", "--timeout=60s")
+        if crd_uid is not None:
+            kubectl(
+                "delete",
+                "--raw",
+                f"/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{crd_name}",
+                "-f",
+                "-",
+                body={
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "preconditions": {"uid": crd_uid},
+                },
+            )
+            kubectl("wait", "--for=delete", f"crd/{crd_name}", "--timeout=20s")
     print(f"=== session-volumes DONE pass={passed} fail=0 skip=0 ===", flush=True)
 
 

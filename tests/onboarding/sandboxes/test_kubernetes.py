@@ -615,7 +615,15 @@ class _FakeCore:
             metadata=SimpleNamespace(uid="claim-uid", deletion_timestamp=None)
         )
 
-    def read_namespaced_config_map(self, name, namespace, _request_timeout=None):
+    def get_namespaced_custom_object(
+        self, group, version, namespace, plural, name, _request_timeout=None
+    ):
+        assert (group, version, plural, name) == (
+            "review.omnigent.ai",
+            "v1alpha1",
+            "sessionvolumegrants",
+            "review-grants",
+        )
         self.calls.append("read_grants")
         result = self.grants.pop(0) if len(self.grants) > 1 else self.grants[0]
         if isinstance(result, Exception):
@@ -731,6 +739,7 @@ def fake_clients(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakeCore, _FakeBatch
     client_mod.ApiClient = lambda cfg=None: SimpleNamespace(  # type: ignore[attr-defined]
         close=lambda: None
     )
+    client_mod.CustomObjectsApi = lambda api_client=None: core  # type: ignore[attr-defined]
     client_mod.CoreV1Api = lambda api_client=None: core  # type: ignore[attr-defined]
     client_mod.BatchV1Api = lambda api_client=None: batch  # type: ignore[attr-defined]
     client_mod.V1DeleteOptions = _FakeDeleteOptions  # type: ignore[attr-defined]
@@ -895,7 +904,10 @@ def _session_volume_launcher() -> KubernetesSandboxLauncher:
         namespace="omnigent-sandboxes",
         env=(),
         session_pvc_binding={
-            "config_map": "review-grants",
+            "registry_name": "review-grants",
+            "registry_group": "review.omnigent.ai",
+            "registry_version": "v1alpha1",
+            "registry_resource": "sessionvolumegrants",
             "agents": ["review-agent"],
             "mount_path": "/review-store",
             "timeout_s": 3,
@@ -915,20 +927,20 @@ def _start_with_session(launcher: KubernetesSandboxLauncher, agent: str = "revie
     )
 
 
-def _grant(**updates: str) -> SimpleNamespace:
+def _grant(**updates: str) -> dict[str, dict[str, str]]:
     data = {
         "session_123.agent": "review-agent",
         "session_123.claim": "review-one",
         "session_123.uid": "claim-uid",
     }
     data.update(updates)
-    return SimpleNamespace(data=data)
+    return {"data": data}
 
 
 def test_session_volume_waits_for_matching_grant_before_creating_resources(fake_clients) -> None:
     core, batch = fake_clients
     _setup_pod_discovery(core)
-    core.grants = [SimpleNamespace(data={}), _grant()]
+    core.grants = [{"data": {}}, _grant()]
     _start_with_session(_session_volume_launcher())
     assert core.calls[:3] == ["read_grants", "read_grants", "read_claim"]
     pod = _pod_spec(batch.created_jobs[0])
@@ -961,10 +973,20 @@ def test_session_volume_rejects_mismatched_or_invalid_grant(fake_clients, update
 
 def test_session_volume_timeout_leaves_no_resources(fake_clients, monkeypatch) -> None:
     core, batch = fake_clients
-    core.grants = [SimpleNamespace(data={})]
+    core.grants = [{"data": {}}]
     clock = iter(range(20))
     monkeypatch.setattr(k8s.time, "monotonic", lambda: next(clock))
     with pytest.raises(click.ClickException, match=r"timed out.*session volume"):
+        _start_with_session(_session_volume_launcher())
+    assert core.created_secrets == []
+    assert batch.created_jobs == []
+
+
+@pytest.mark.parametrize("registry", [None, [], {"data": []}, {"data": None}])
+def test_session_volume_invalid_registry_fails_without_resources(fake_clients, registry) -> None:
+    core, batch = fake_clients
+    core.grants = [registry]
+    with pytest.raises(click.ClickException, match="invalid session volume registry"):
         _start_with_session(_session_volume_launcher())
     assert core.created_secrets == []
     assert batch.created_jobs == []
