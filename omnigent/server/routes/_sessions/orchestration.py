@@ -7847,16 +7847,19 @@ async def _routing_host_for_create(
         to another user.
     """
     from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.stores.host_store import require_host_session_scope
 
     host_store = getattr(request.app.state, "host_store", None)
     if host_store is None or body.host_id is None:
         return None
-    return await asyncio.to_thread(
+    host = await asyncio.to_thread(
         resolve_host_owner,
         user_id=user_id,
         host_id=body.host_id,
         host_store=host_store,
     )
+    require_host_session_scope(host.scope_session_id, None)
+    return host
 
 
 def _create_resolved_harness(
@@ -8486,10 +8489,12 @@ async def _create_session_from_existing_agent(
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
     inherited_runner_id: str | None = None
+    inherited_root_id: str | None = None
     if body.parent_session_id is not None:
         parent_conv = conversation_store.get_conversation(body.parent_session_id)
         if parent_conv is not None:
             inherited_runner_id = parent_conv.runner_id
+            inherited_root_id = parent_conv.root_conversation_id
             # Defense-in-depth: don't inherit a runner the
             # caller doesn't own.
             if (
@@ -8517,6 +8522,7 @@ async def _create_session_from_existing_agent(
             agent=agent,
             agent_cache=agent_cache,
             request=request,
+            root_session_id=inherited_root_id,
         )
 
     # Git worktree options (optional). Two modes on body.git:

@@ -30,7 +30,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.stores import ConversationStore
-from omnigent.stores.host_store import Host, HostStore, host_is_live
+from omnigent.stores.host_store import Host, HostStore, host_is_live, require_host_session_scope
 from omnigent.stores.permission_store import PermissionStore
 
 
@@ -202,4 +202,5 @@ def resolve_host_launch(
     ):
         raise HTTPException(status_code=404, detail="session not found")
 
+    require_host_session_scope(host.scope_session_id, conv.root_conversation_id)
     return HostLaunchTarget(host=host, conn=conn, conv=conv)

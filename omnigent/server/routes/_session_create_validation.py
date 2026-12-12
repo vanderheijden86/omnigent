@@ -363,6 +363,7 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    root_session_id: str | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
@@ -378,11 +379,14 @@ async def _authorize_host_for_workspace(
     :param host_store: Persistent host registrations; ``None`` skips
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
+    :param root_session_id: Stored root of the authorized parent. ``None``
+        denotes a new root, which cannot use a session-owned host.
     :returns: The host's display name for error messages, or ``None``.
     :raises OmnigentError: ``WRONG_REPLICA`` when the host is live but
         its tunnel is on another replica.
     """
     from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.stores.host_store import require_host_session_scope
 
     if host_store is None:
         return None
@@ -392,6 +396,7 @@ async def _authorize_host_for_workspace(
         host_id=host_id,
         host_store=host_store,
     )
+    require_host_session_scope(host.scope_session_id, root_session_id)
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
@@ -448,8 +453,9 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    root_session_id: str | None = None,
 ) -> str:
-    """Validate a connected-host workspace against the agent's os_env boundary."""
+    """Validate a workspace for a stored parent root, or a new root when absent."""
     workspace = _require_absolute_host_workspace(workspace)
     if agent_cache is None:
         # Should never happen in production — the route factory always wires
@@ -470,6 +476,7 @@ async def validate_existing_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        root_session_id=root_session_id,
     )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block
@@ -510,6 +517,7 @@ async def validate_uploaded_bundle_host_workspace(
     spec_cwd: str | None,
     host_store: Any | None,
     host_registry: Any | None,
+    root_session_id: str | None = None,
 ) -> str:
     """
     Validate a connected-host workspace for a bundle-upload create.
@@ -530,6 +538,8 @@ async def validate_uploaded_bundle_host_workspace(
         or ``None`` when the spec has no os_env block.
     :param host_store: Persistent host registrations.
     :param host_registry: Live host tunnels on this replica.
+    :param root_session_id: Stored root of an authorized parent. ``None``
+        denotes a new root, which cannot use a session-owned host.
     :returns: The canonical workspace path to persist on the session
         row.
     :raises OmnigentError: On any validation failure; ``INTERNAL_ERROR``
@@ -546,6 +556,7 @@ async def validate_uploaded_bundle_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        root_session_id=root_session_id,
     )
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,

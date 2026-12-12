@@ -80,9 +80,27 @@ wake use that pair. Removing the required-agent configuration refuses recovery
 before changing provider resources or re-arming credentials. Existing ordinary
 hosts remain unscoped. The paired columns require the managed-host scope migration.
 
-The durable pair preserves provisioning identity. It does not by itself confine
-HTTP attachments or owner credentials. Those authorization boundaries must also
-pass before a deployment enables review volumes.
+Host-backed session creation and explicit host launch compare the stored session
+root with that host identity before workspace probes, model queries or launch
+frames. A new root, unrelated child or fork cannot attach to the host. A child of
+the provisioning root can attach. Both conversation creation factories and the
+host-binding store method enforce the same rule, including deployments that keep
+conversation roots and host metadata in separate databases. Caller labels cannot
+authorize attachment.
+
+These checks do not confine runner-ID reuse or owner credentials. Those
+authorization boundaries must also pass before a deployment enables review
+volumes. The HTTP regression uses trusted-header authentication and a simulated
+host transport. It does not prove scoped Runner credentials or a Kubernetes
+managed-session deployment.
+
+Run the attachment regressions from the Omnigent checkout:
+
+```sh
+uv run --no-sync pytest -q -o addopts= --timeout=30 \
+  tests/stores/test_host_session_scope.py \
+  tests/server/integration/test_host_session_scope.py
+```
 
 ## Platform obligations
 

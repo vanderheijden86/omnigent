@@ -36,6 +36,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 
 # A host is considered live only if its row was touched (connect or
@@ -48,6 +49,12 @@ from omnigent.harness_availability import HarnessAvailability, is_harness_availa
 # (PING_INTERVAL_S * PING_MISS_THRESHOLD) so a healthy host that is
 # still heart-beating is never falsely aged out.
 HOST_LIVENESS_TTL_S = 90
+
+
+def require_host_session_scope(scope_session_id: str | None, root_session_id: str | None) -> None:
+    """Authorize a stored session family for session-owned host resources."""
+    if scope_session_id is not None and scope_session_id != root_session_id:
+        raise OmnigentError("host belongs to another session family", code=ErrorCode.FORBIDDEN)
 
 
 @dataclass

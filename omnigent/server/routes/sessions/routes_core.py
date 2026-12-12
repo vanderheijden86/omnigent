@@ -742,6 +742,7 @@ def register_core_routes(
         _reject_server_reserved_label_seed(parsed_metadata.labels)
 
         inherited_runner_id: str | None = None
+        inherited_root_id: str | None = None
         if parsed_metadata.parent_session_id is not None:
             inherited_runner_id = await _authorize_bundled_parent_and_inherit_runner(
                 parsed_metadata.parent_session_id,
@@ -750,6 +751,11 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
             )
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, parsed_metadata.parent_session_id
+            )
+            if parent is not None:
+                inherited_root_id = parent.root_conversation_id
 
         bundle_bytes = await bundle.read()
         # Validate the bundle BEFORE any row exists: the external-host
@@ -779,6 +785,7 @@ def register_core_routes(
                 spec_cwd=getattr(os_env, "cwd", None) if os_env is not None else None,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_registry=getattr(request.app.state, "host_registry", None),
+                root_session_id=inherited_root_id,
             )
             parsed_metadata = parsed_metadata.model_copy(update={"workspace": canonical_workspace})
 

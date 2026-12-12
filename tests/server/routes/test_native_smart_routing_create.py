@@ -2132,6 +2132,25 @@ def _null_runner_client() -> Any:
     return SimpleNamespace()
 
 
+async def test_routing_refuses_owned_scoped_host_before_model_queries() -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
+
+    host = _host(None)
+    host.scope_session_id = "a" * 32
+    body = SimpleNamespace(host_id=host.host_id, smart_routing_message=ROUTING_MESSAGE)
+    with patch(
+        "omnigent.server.routes._sessions.orchestration._pre_session_model_catalog",
+        new_callable=AsyncMock,
+    ) as catalog:
+        with pytest.raises(OmnigentError) as error:
+            await _resolve_native_smart_routing(
+                cast("Any", body), cast("Any", _routing_request(host)), host.user_id
+            )
+        assert error.value.code == ErrorCode.FORBIDDEN
+        catalog.assert_not_awaited()
+
+
 async def test_routing_authorizes_host_ownership_before_touching_the_host() -> None:
     """A foreign ``host_id`` is rejected before any host read or frame push."""
     from fastapi import HTTPException

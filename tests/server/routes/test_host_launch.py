@@ -28,6 +28,7 @@ class _FakeHost:
     user_id: str = "alice"
     status: str = "online"
     updated_at: int = field(default_factory=now_epoch)
+    scope_session_id: str | None = None
 
 
 @dataclass

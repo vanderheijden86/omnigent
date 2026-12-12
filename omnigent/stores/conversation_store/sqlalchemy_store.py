@@ -35,6 +35,7 @@ from omnigent.db.db_models import (
     SqlConversationItem,
     SqlConversationLabel,
     SqlConversationMetadata,
+    SqlHost,
     SqlPolicy,
     SqlProject,
     SqlSessionPermission,
@@ -98,6 +99,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     pinned_label_key,
 )
+from omnigent.stores.host_store import require_host_session_scope
 
 _logger = logging.getLogger(__name__)
 
@@ -894,6 +896,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 {"id": uuid_to_bytes(conversation_id)},
             )
 
+    def _require_host_scope(self, host_id: str | None, root_id: str) -> None:
+        if host_id is None:
+            return
+        with self._session("authorize_host_session_scope") as session:
+            host = session.get(SqlHost, (current_workspace_id(), host_id))
+            if host is not None:
+                require_host_session_scope(host.scope_session_id, root_id)
+
     def create_conversation(
         self,
         kind: str = "default",
@@ -988,6 +998,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             f"parent conversation {parent_conversation_id!r} does not exist"
                         )
                     root_id = parent_row.root_conversation_id
+            self._require_host_scope(host_id, root_id)
             if parent_conversation_id is not None and not title:
                 title = f"untitled:{new_id}"
             with self._conv_session("insert_conversation") as ap_sess:
@@ -3421,6 +3432,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``host_id`` is being set on a row with no ``workspace``
             and the caller did not supply one).
         """
+        with self._conv_session("authorize_host_session_scope") as ap_sess:
+            ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
+            if ap_row is None:
+                raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
+            self._require_host_scope(host_id, ap_row.root_conversation_id)
         with self._session("set_host_id") as session:
             meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
             if meta is None:
@@ -3620,6 +3636,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 root_conversation_id = parent_row.root_conversation_id
 
+        self._require_host_scope(host_id, root_conversation_id or conversation_id)
         conversation_row = _new_session_conversation_row(
             conversation_id,
             now,

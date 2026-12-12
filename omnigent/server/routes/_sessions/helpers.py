@@ -5018,6 +5018,7 @@ async def _validate_session_workspace(
     agent: Any,
     agent_cache: AgentCache | None,
     request: Request,
+    root_session_id: str | None = None,
 ) -> str:
     """
     Validate a session's workspace against the agent's os_env boundary.
@@ -5046,6 +5047,8 @@ async def _validate_session_workspace(
         spec; ``None`` is treated as a server config error.
     :param request: FastAPI request; ``request.app.state``
         carries the host registry and host store.
+    :param root_session_id: Stored root of an authorized parent, or ``None``
+        for a new root. Never read from caller labels.
     :returns: The canonicalized workspace path that should be
         stored on the session row, e.g.
         ``"/Users/corey/universe/src/foo"`` (realpath; symlinks
@@ -5063,6 +5066,7 @@ async def _validate_session_workspace(
         agent_cache=agent_cache,
         host_store=getattr(request.app.state, "host_store", None),
         host_registry=getattr(request.app.state, "host_registry", None),
+        root_session_id=root_session_id,
     )
 
 
