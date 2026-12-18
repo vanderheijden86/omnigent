@@ -1,0 +1,16 @@
+Working directory /home/omnigent/workspace/omnigent
+Bootstrap: timeout 45s pip install --target /tmp/vsi-tool --retries 1 'uv>=0.11.8'
+Initial timeout 120s /tmp/vsi-tool/bin/uv sync --frozen --group lint failed due to absent pnpm. Used CI Python settings:
+OMNIGENT_SKIP_WEB_UI=true timeout 180s /tmp/vsi-tool/bin/uv sync --frozen --extra all --extra databricks --group dev  (exit 0)
+timeout 10s python3 /tmp/vsi-links.py  (exit 0)
+git diff --check  (exit 0)
+timeout 180s .venv/bin/python -m pytest tests/deploy --timeout=45 -q --junitxml=/tmp/vsi-deploy.xml  (exit 0, 92 passed, 0 failed/skipped/interrupted/unrun)
+timeout 60s .venv/bin/pre-commit run --files deploy/README.md  (exit 0, 4 passed, 0 failed, 26 skipped by selectors)
+timeout 60s .venv/bin/ruff check .  (exit 1, 3 errors in unchanged notebooks, omnigent-zfg)
+timeout 60s .venv/bin/ruff format --check .  (exit 2, 2 notebooks need formatting and 1 is invalid, omnigent-zfg)
+git diff --exit-code origin/main -- web/src/shell/__fixtures__  (exit 0)
+git ls-files -z '*.py' '*.pyi' | timeout 60s xargs -0 .venv/bin/ruff check --force-exclude  (exit 0, 4 existing noqa warnings)
+git ls-files -z '*.py' '*.pyi' | timeout 60s xargs -0 .venv/bin/ruff format --check --force-exclude  (exit 0, 2621 already formatted)
+timeout 120s .venv/bin/pyrefly check  (exit 0, 0 errors)
+OMNIGENT_SKIP_WEB_UI=true timeout 90s /tmp/vsi-tool/bin/uv build --wheel --out-dir /tmp/vsi-dist  (exit 0)
+17 guides, 26 valid link occurrences including fragments, 22 preserved, 4 added: ['boxlite/README.md', 'cwsandbox/README.md', 'kubernetes/README.md', 'openshell/README.md']
