@@ -1,0 +1,89 @@
+Round 2 verification, 2026-12-19 17:04 UTC
+SHAs cited=26 resolve=26 fail=0 []
+fork  4acf6d1c9:.github/pull_request_template.md  [Requirements shared by every entry]
+fork  4acf6d1c9:CONTRIBUTING.md  [Requirements shared by every entry]
+fork  10839ab84:deploy/README.md  [1. Link the missing provider guides i]
+fork  cad831594:omnigent/onboarding/sandboxes/kubernetes.py  [2. Configurable Runner Pod seccomp pr]
+fork  cad831594:omnigent/server/managed_hosts.py  [2. Configurable Runner Pod seccomp pr]
+fork  cad831594:tests/onboarding/sandboxes/test_kubernetes.py  [2. Configurable Runner Pod seccomp pr]
+fork  cad831594:tests/server/helpers.py  [2. Configurable Runner Pod seccomp pr]
+fork  cad831594:tests/server/test_managed_hosts.py  [2. Configurable Runner Pod seccomp pr]
+fork  f3d44b05f:omnigent/onboarding/ambient.py  [3. Honour CODEX_HOME when detecting a]
+fork  f3d44b05f:omnigent/onboarding/codex_auth_readiness.py  [3. Honour CODEX_HOME when detecting a]
+fork  f3d44b05f:tests/onboarding/test_ambient.py  [3. Honour CODEX_HOME when detecting a]
+fork  5fb055c88:omnigent/inner/codex_executor.py  [4. Deployment-named Codex login sourc]
+fork  5fb055c88:tests/inner/test_codex_executor.py  [4. Deployment-named Codex login sourc]
+fork  884063406:deploy/kubernetes/README.md  [5. Kubernetes sandbox launch guide]
+fork  884063406:deploy/kubernetes/overlays/sandbox-runners/  [5. Kubernetes sandbox launch guide]
+fork  884063406:docs/architecture/  [5. Kubernetes sandbox launch guide]
+fork  884063406:docs/architecture/kubernetes-sandbox.md  [5. Kubernetes sandbox launch guide]
+fork  884063406:omnigent/onboarding/sandboxes/kubernetes.py  [5. Kubernetes sandbox launch guide]
+fork  884063406:omnigent/server/managed_hosts.py  [5. Kubernetes sandbox launch guide]
+fork  4acf6d1c9:docs/architecture/runner-lifecycle.md  [6. Runner lifecycle guide]
+upstream upstream/main:docs/network-resilience.md  [6. Runner lifecycle guide]
+upstream upstream/main:docs/runner-recovery-measurement.md  [6. Runner lifecycle guide]
+upstream upstream/main:docs/tunnel-lifecycle-diagnostics.md  [6. Runner lifecycle guide]
+fork  4acf6d1c9:omnigent/codex_native.py  [6. Runner lifecycle guide]
+fork  4acf6d1c9:omnigent/host/connect.py  [6. Runner lifecycle guide]
+fork  4acf6d1c9:omnigent/runner/app.py  [6. Runner lifecycle guide]
+fork  790fd23ed:docs/extending/kubernetes-volume-grants.md  [7. Session volume grants and managed-]
+fork  790fd23ed:docs/extending/sandbox_providers.md  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/db/db_models.py  [7. Session volume grants and managed-]
+upstream upstream/main:omnigent/db/migrations/versions/gc1b2c3d4e5f_add_hosts_deleted_at.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/db/migrations/versions/gc1b2c3d4e5f_add_managed_host_session_scope.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/onboarding/sandboxes/base.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/onboarding/sandboxes/kubernetes.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/onboarding/sandboxes/kubernetes_volumes.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/onboarding/sandboxes/types.py  [7. Session volume grants and managed-]
+upstream upstream/main:omnigent/server/agent_session_scope.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/server/managed_hosts.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/server/routes/_sessions/orchestration.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/server/routes/sessions/routes_core.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/stores/conversation_store/sqlalchemy_store.py  [7. Session volume grants and managed-]
+fork  790fd23ed:omnigent/stores/host_store.py  [7. Session volume grants and managed-]
+fork  790fd23ed:tests/db/test_migration_managed_host_scope.py  [7. Session volume grants and managed-]
+fork  790fd23ed:tests/e2e/integrations/deploy/kubernetes/e2e_session_volumes.py  [7. Session volume grants and managed-]
+fork  790fd23ed:tests/server/integration/test_host_session_scope.py  [7. Session volume grants and managed-]
+fork  790fd23ed:tests/stores/test_host_session_scope.py  [7. Session volume grants and managed-]
+fork  3be5650e2:omnigent/inner/codex_executor.py  [Not to send: codex-native app-server ]
+upstream upstream/main:omnigent/inner/codex_worker.py  [Not to send: codex-native app-server ]
+fork  3be5650e2:tests/inner/test_codex_executor_sandbox_wrap.py  [Not to send: codex-native app-server ]
+fork  4acf6d1c9:deploy/README.md  [Send order]
+fork  4acf6d1c9:docs/architecture/kubernetes-sandbox.md  [Gaps no fork branch addresses]
+fork  4acf6d1c9:docs/architecture/runner-lifecycle.md  [Gaps no fork branch addresses]
+fork  4acf6d1c9:omnigent/runner/app.py  [Gaps no fork branch addresses]
+fork  4acf6d1c9:omnigent/runner/transports/ws_tunnel/serve.py  [Gaps no fork branch addresses]
+path citations: fork=47 upstream=6 fail=0
+branches cited=9 on origin=9; 10/10 commit-on-branch ancestry checks ok
+headers=18 (TOC present) emdash=0 trailing_ws=0 mermaid=0
+ruff format..........................................(no files to check)Skipped
+ruff check...........................................(no files to check)Skipped
+pyrefly..............................................(no files to check)Skipped
+no globally-clobbering asyncio monkeypatch...........(no files to check)Skipped
+no unconditional `@pytest.mark.skip`.................(no files to check)Skipped
+no new hardcoded LLM model ids.......................(no files to check)Skipped
+web prettier.........................................(no files to check)Skipped
+web theme palette CSS generation.....................(no files to check)Skipped
+web oxlint...........................................(no files to check)Skipped
+web TypeScript type check............................(no files to check)Skipped
+VS Code extension TypeScript type check..............(no files to check)Skipped
+Web extension SDK TypeScript type check..............(no files to check)Skipped
+Hello extension TypeScript type check................(no files to check)Skipped
+Hello extension bundle is up to date.................(no files to check)Skipped
+Canvas TypeScript type check.........................(no files to check)Skipped
+Canvas bundle is up to date..........................(no files to check)Skipped
+android ktlint format................................(no files to check)Skipped
+android ktlint check.................................(no files to check)Skipped
+web ios swift-format.................................(no files to check)Skipped
+web ios swift format lint............................(no files to check)Skipped
+sync omnigent/version.py to pyproject version........(no files to check)Skipped
+normalize uv.lock registry to pypi.org...............(no files to check)Skipped
+routing protobuf bindings are up to date.............(no files to check)Skipped
+trim trailing whitespace.............................(no files to check)Skipped
+ensure files end with newline........................(no files to check)Skipped
+check yaml syntax....................................(no files to check)Skipped
+check for merge conflicts................................................Passed
+prevent large files......................................................Passed
+check for case conflicts.................................................Passed
+check line endings.......................................................Passed
+exit=0
