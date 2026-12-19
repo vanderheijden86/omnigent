@@ -1,0 +1,36 @@
+[INFO] Initializing environment for https://github.com/pre-commit/pre-commit-hooks.
+[WARNING] repo `https://github.com/pre-commit/pre-commit-hooks` uses deprecated stage names (commit, push) which will be removed in a future version.  Hint: often `pre-commit autoupdate --repo https://github.com/pre-commit/pre-commit-hooks` will fix this.  if it does not -- consider reporting an issue to that repo.
+[INFO] Installing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+ruff format..........................................(no files to check)Skipped
+ruff check...........................................(no files to check)Skipped
+pyrefly..............................................(no files to check)Skipped
+no globally-clobbering asyncio monkeypatch...........(no files to check)Skipped
+no unconditional `@pytest.mark.skip`.................(no files to check)Skipped
+no new hardcoded LLM model ids.......................(no files to check)Skipped
+web prettier.........................................(no files to check)Skipped
+web theme palette CSS generation.....................(no files to check)Skipped
+web oxlint...........................................(no files to check)Skipped
+web TypeScript type check............................(no files to check)Skipped
+VS Code extension TypeScript type check..............(no files to check)Skipped
+Web extension SDK TypeScript type check..............(no files to check)Skipped
+Hello extension TypeScript type check................(no files to check)Skipped
+Hello extension bundle is up to date.................(no files to check)Skipped
+Canvas TypeScript type check.........................(no files to check)Skipped
+Canvas bundle is up to date..........................(no files to check)Skipped
+android ktlint format................................(no files to check)Skipped
+android ktlint check.................................(no files to check)Skipped
+web ios swift-format.................................(no files to check)Skipped
+web ios swift format lint............................(no files to check)Skipped
+sync omnigent/version.py to pyproject version........(no files to check)Skipped
+normalize uv.lock registry to pypi.org...............(no files to check)Skipped
+routing protobuf bindings are up to date.............(no files to check)Skipped
+trim trailing whitespace.............................(no files to check)Skipped
+ensure files end with newline........................(no files to check)Skipped
+check yaml syntax....................................(no files to check)Skipped
+check for merge conflicts................................................Passed
+prevent large files......................................................Passed
+check for case conflicts.................................................Passed
+check line endings.......................................................Passed
+exit=0
