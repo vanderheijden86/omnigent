@@ -1,0 +1,563 @@
+# Kubernetes sandbox: from session request to a running Runner Pod
+
+This guide traces how a `POST /v1/sessions` request with `host_type: managed`
+becomes a Kubernetes Pod that runs `omnigent host`, and how that host then
+starts the session's runner. Every statement names the file and function it
+describes. Paths are relative to the repository root, and the code was read at
+commit `10839ab8` of `main`.
+
+The guide describes current behaviour only. It changes no code.
+
+## Contents
+
+- [Scope and vocabulary](#scope-and-vocabulary)
+- [End-to-end sequence](#end-to-end-sequence)
+- [1. Configuration loads at server start](#1-configuration-loads-at-server-start)
+- [2. Session API entry](#2-session-api-entry)
+- [3. Provider selection](#3-provider-selection)
+- [4. Background launch pipeline](#4-background-launch-pipeline)
+- [5. Kubernetes objects the launcher creates](#5-kubernetes-objects-the-launcher-creates)
+- [6. Pod spec](#6-pod-spec)
+  - [6.1 Containers and commands](#61-containers-and-commands)
+  - [6.2 Security context and seccomp](#62-security-context-and-seccomp)
+  - [6.3 User namespaces](#63-user-namespaces)
+  - [6.4 Resource requests and limits](#64-resource-requests-and-limits)
+  - [6.5 Credentials, env and volumes](#65-credentials-env-and-volumes)
+  - [6.6 Job lifecycle fields](#66-job-lifecycle-fields)
+- [7. Readiness](#7-readiness)
+- [8. Failure paths](#8-failure-paths)
+- [9. Teardown, resume and the agent_sandbox variant](#9-teardown-resume-and-the-agent_sandbox-variant)
+- [10. Cluster prerequisites](#10-cluster-prerequisites)
+- [Known gaps](#known-gaps)
+
+## Scope and vocabulary
+
+| Term | Meaning | Source |
+| --- | --- | --- |
+| Managed host | A host the server provisions itself, as opposed to a host the user connects. | `omnigent/server/schemas.py`, `_SessionCreateRequestBase._check_managed_host_fields` |
+| Sandbox launcher | The provider class that creates and deletes the sandbox. | `omnigent/onboarding/sandboxes/base.py`, `SandboxHostLauncher` |
+| Runner Job | The `batch/v1` Job whose Pod runs `omnigent host`. | `omnigent/onboarding/sandboxes/kubernetes.py`, `build_job_manifest` |
+| Launch token | A per-launch secret the host uses to authenticate its tunnel. | `omnigent/server/managed_hosts.py`, `_register_and_start_host` |
+
+The model is "entrypoint as host": the container command is `omnigent host`, so
+the server never execs into a running container and needs no `pods/exec` right
+(module docstring of `omnigent/onboarding/sandboxes/kubernetes.py`).
+
+The runner itself is not a separate Pod. The host process inside the Pod
+receives a launch-runner frame from the server and starts the runner there
+(`omnigent/server/routes/_sessions/orchestration.py`,
+`_bind_and_launch_managed_runner`, which calls `_launch_runner_on_host`).
+
+## End-to-end sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant API as Session route
+    participant BG as Launch task
+    participant MH as managed_hosts
+    participant K as KubernetesSandboxLauncher
+    participant KA as Kubernetes API
+
+    C->>API: POST /v1/sessions host_type managed
+    API->>API: _schedule_managed_launch validates provider and repo
+    API->>BG: asyncio.create_task _run_managed_launch
+    API-->>C: 201 Created, status provisioning
+    BG->>MH: launch_managed_host
+    MH->>K: prepare and provision reserve Job name
+    MH->>MH: register_managed_host arms launch token
+    MH->>K: start_host
+    K->>KA: create token Secret
+    K->>KA: create Job
+    K->>KA: poll Pod until phase Running
+    K-->>MH: workspace path
+    MH->>MH: _wait_for_host_online polls hosts table
+    MH-->>BG: ManagedHostLaunch host_id and workspace
+    BG->>BG: set_host_id then launch runner on host
+    BG->>BG: wait for runner tunnel, publish ready
+```
+
+## 1. Configuration loads at server start
+
+- The `server` command in `omnigent/cli.py` calls `parse_sandbox_config` on the
+  `sandbox:` section of the server config, and turns a `ValueError` into a
+  startup error. A malformed `sandbox:` section therefore stops the server
+  rather than failing the first managed session.
+- `create_app` in `omnigent/server/app.py` stores the result on
+  `app.state.sandbox_config`, where the session routes read it.
+- `parse_sandbox_config` in `omnigent/server/managed_hosts.py` accepts either a
+  scalar `provider:` or a `providers:` list, and returns a
+  `ManagedSandboxDeployment`.
+- For `provider: kubernetes` (and `agent_sandbox`),
+  `_parse_single_provider_sandbox_config` rejects unknown keys in
+  `sandbox.kubernetes`. The allowed keys are `image`, `env`, `namespace`,
+  `secret_name`, `service_account`, `node_selector`, `kubeconfig`,
+  `in_cluster`, `resources`, `pvc_mounts`, `secret_mounts`,
+  `pod_ready_timeout_s` and `runtime_class`. It then builds a factory with
+  `_kubernetes_launcher_factory` and sets the token lifetime to
+  `KUBERNETES_MANAGED_TOKEN_TTL_S` (7 days).
+- `_kubernetes_launcher_factory` validates names and node-selector labels
+  (`_validate_kubernetes_identifiers`) at parse time, and returns a closure
+  that constructs `KubernetesSandboxLauncher`, or `AgentSandboxLauncher` when
+  `agent_sandbox=True`. The closure imports the launcher lazily, so the
+  `kubernetes` Python client is needed only at launch time.
+
+## 2. Session API entry
+
+- `create_session` in `omnigent/server/routes/sessions/routes_core.py` handles
+  `POST /v1/sessions` (JSON and multipart bodies).
+- Request validation happens first, in
+  `_SessionCreateRequestBase._check_managed_host_fields`
+  (`omnigent/server/schemas.py`): with `host_type: managed`, `host_id` must be
+  absent, and `workspace`, when present, must parse as a repository URL with
+  an optional `#<branch>` (`parse_repo_workspace` in
+  `omnigent/server/managed_hosts.py`). `sandbox_provider` is rejected for any
+  other host type.
+- After the session row exists and the creator holds owner permission,
+  `create_session` calls `_schedule_managed_launch` when
+  `body.host_type == "managed"` and no runner is bound.
+- `_schedule_managed_launch` (nested in the route registration function of
+  `routes_core.py`) does the synchronous checks and returns at once:
+  1. It raises `OmnigentError` (`INVALID_INPUT`) when `app.state` has no
+     `sandbox_config`, `host_store` or `managed_launches`.
+  2. It raises `INVALID_INPUT` when a named `sandbox_provider` is not offered
+     (`ManagedSandboxDeployment.for_provider` returns `None`).
+  3. It parses the repository workspace and stores the raw value as the
+     session label `omnigent.sandbox.repo` (`MANAGED_REPO_LABEL_KEY`), so a
+     later relaunch can clone again.
+  4. It calls `ManagedLaunchTracker.begin`, publishes the `provisioning`
+     stage with `_publish_sandbox_status`, and starts `_run_managed_launch`
+     with `asyncio.create_task`.
+- The create request therefore returns 201 before any Kubernetes object
+  exists. The comment in `_schedule_managed_launch` gives the reason:
+  provisioning takes tens of seconds and must not block the POST.
+
+## 3. Provider selection
+
+- `ManagedSandboxDeployment.for_provider` (`omnigent/server/managed_hosts.py`)
+  returns the default config when the request names no provider, the matching
+  config when it names an offered one, and `None` otherwise.
+- `ManagedSandboxDeployment.default` prefers the first config whose provider
+  supports managed launch, and falls back to the first entry.
+- `_select_provider_config` repeats the lookup inside the background launch
+  and raises HTTP 400 when the provider is not configured.
+- `launch_managed_host` then calls `entry.launcher_factory()`, which runs the
+  closure from `_kubernetes_launcher_factory` and constructs the launcher. The
+  constructor (`KubernetesSandboxLauncher.__init__`) only stores config. It
+  creates no API client, so building a launcher never needs the cluster to be
+  reachable.
+
+## 4. Background launch pipeline
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant BG as _run_managed_launch
+    participant PR as _provision_managed_sandbox
+    participant MH as launch_managed_host
+    participant RS as _register_and_start_host
+    participant HS as HostStore
+    participant BR as _bind_and_launch_managed_runner
+
+    BG->>BG: resolve_managed_agent_label
+    BG->>PR: provision
+    PR->>MH: launch_managed_host
+    MH->>MH: launcher.prepare then launcher.provision
+    MH->>RS: register and start
+    RS->>HS: register_managed_host with token digest and sandbox_id
+    RS->>RS: _start_sandbox_host calls start_host in a thread
+    RS->>HS: _wait_for_host_online polls is_online
+    RS-->>PR: workspace
+    PR-->>BG: ManagedHostLaunch
+    BG->>BR: bind host and launch runner
+    BR->>BR: set_host_id, publish connecting
+    BR->>BR: _launch_runner_on_host then _wait_for_managed_runner_tunnel
+    BR->>BR: tracker.finish, publish ready
+```
+
+- `_run_managed_launch` (`omnigent/server/routes/_sessions/orchestration.py`)
+  resolves the agent classifier with `resolve_managed_agent_label`, then calls
+  `_provision_managed_sandbox` and `_bind_and_launch_managed_runner`.
+- `_provision_managed_sandbox` (`omnigent/server/routes/_sessions/helpers.py`)
+  calls `relaunch_managed_host` for an existing host row, or
+  `launch_managed_host` for a new one. It passes an `_on_stage` callback that
+  forwards launcher stages to `_publish_sandbox_status`.
+- `launch_managed_host` (`omnigent/server/managed_hosts.py`) mints
+  `host_id = uuid4().hex` and `host_name = managed-<first 8 hex>`, then runs
+  `launcher.prepare` and `launcher.provision` in worker threads.
+  - `KubernetesSandboxLauncher.prepare` only checks that the `kubernetes`
+    package imports (`_ensure_sdk`).
+  - `KubernetesSandboxLauncher.provision` creates nothing. It returns a name
+    from `_new_pod_name`: `omnigent-<label, at most 40 chars>-<6 hex>`.
+    Reserving the name first lets the server arm the token against it before
+    the Job exists (docstring of `provision`).
+- `_register_and_start_host` generates the token with
+  `secrets.token_urlsafe(32)` and calls `HostStore.register_managed_host`
+  (`omnigent/stores/host_store.py`) with the provider, the sandbox id and an
+  expiry of `now + token_ttl_s`. The token is armed before the host process
+  starts, so it resolves when the host first dials in.
+- `_start_sandbox_host` calls `launcher.start_host` in a thread. Because
+  `KubernetesSandboxLauncher.capabilities` sets
+  `classifies_runner_by_agent=True`, the agent name is passed through.
+- `_register_and_start_host` then awaits `_wait_for_host_online`
+  (section 7).
+- `_bind_and_launch_managed_runner` writes the host and workspace to the
+  session with `conversation_store.set_host_id`, publishes `connecting`, sends
+  the launch-runner frame with `_launch_runner_on_host`, waits for the runner
+  tunnel with `_wait_for_managed_runner_tunnel`, and on success calls
+  `ManagedLaunchTracker.finish` and publishes `ready`.
+
+## 5. Kubernetes objects the launcher creates
+
+`KubernetesSandboxLauncher.start_host`
+(`omnigent/onboarding/sandboxes/kubernetes.py`) does the following, in order:
+
+1. Resolves namespace, image, literal env and service account:
+   - `_resolve_namespace`: config, then `OMNIGENT_KUBERNETES_NAMESPACE`, then
+     `omnigent-sandboxes`.
+   - `_resolve_image`: config, then `OMNIGENT_KUBERNETES_HOST_IMAGE`, then
+     `DEFAULT_HOST_IMAGE` from `omnigent/onboarding/sandboxes/base.py`.
+   - `_resolve_service_account`: config, then
+     `OMNIGENT_KUBERNETES_SERVICE_ACCOUNT`, then `omnigent-runner`.
+   - `_resolve_secret`: config, then `OMNIGENT_KUBERNETES_SECRET`, else none.
+   - Environment-variable overrides of names pass through
+     `_validate_k8s_name_env`, because they skip the config parser.
+2. Computes the workspace as `/home/omnigent/workspace`, plus `/<repo_name>`
+   when a repository is cloned, and calls `on_stage("starting")`.
+3. Builds the Job manifest with `build_job_manifest` (section 6).
+4. Creates the token Secret `<job>-token` with `create_namespaced_secret`,
+   from `build_token_secret_manifest`. The Secret is created before the Job so
+   the Pod's `secretKeyRef` resolves at once (comment in `start_host`).
+5. Creates the Job through `_create_workload`, which calls
+   `BatchV1Api.create_namespaced_job`. `AgentSandboxLauncher` overrides this
+   seam (section 9).
+6. Waits with `_wait_for_pod_running` (section 7).
+7. Closes the API client in a `finally` block (`_close_clients`) and returns
+   the workspace path.
+
+`_load_clients` builds an isolated `kubernetes.client.Configuration`. It
+tries in-cluster ServiceAccount config first and falls back to a kubeconfig
+(`sandbox.kubernetes.kubeconfig`, then `OMNIGENT_KUBERNETES_KUBECONFIG`),
+unless `in_cluster` forces one source.
+
+Every created object carries the labels `app.kubernetes.io/managed-by:
+omnigent` and `omnigent.ai/role: sandbox-host` (`build_job_manifest`,
+`build_token_secret_manifest`). The Job and its Pod template also carry
+`omnigent.ai/agent: <agent>` when the agent name is a valid label value
+(`_is_valid_label_value`). An invalid name is logged and left off, never
+rewritten.
+
+## 6. Pod spec
+
+All fields below come from `build_job_manifest` in
+`omnigent/onboarding/sandboxes/kubernetes.py` unless the text names another
+function. The function is pure (no I/O), so its unit tests cover the security
+and lifecycle decisions (its docstring).
+
+### 6.1 Containers and commands
+
+| Container | Name constant | Command | Purpose |
+| --- | --- | --- | --- |
+| Init | `_INIT_CONTAINER_NAME` = `workspace-prep` | `_render_workspace_prep_command` | `mkdir` the workspace, optionally wire the GitHub credential broker and `git clone`, optionally write injected host config |
+| Main | `_CONTAINER_NAME` = `host` | `_render_host_command` | `exec python3 -c <reaper> omnigent host --server <url>` |
+
+- Both containers use the same image and `workingDir: /home/omnigent`
+  (`_HOME_DIR`), and share the `home` `emptyDir` volume.
+- The clone uses `git clone [--branch <b> --single-branch] -- <url> <dir>`.
+  Before it, the init script calls `configure_clone_credentials` from
+  `omnigent/git_credential_github.py` with `|| true`, so a broker failure
+  falls back to `GIT_TOKEN` (`_render_workspace_prep_command`).
+- The main container runs `_REAPER_SRC` as PID 1. It starts `omnigent host`
+  as a child, forwards SIGTERM and SIGINT, reaps orphans, and exits with the
+  child's status.
+- No liveness or readiness probe is defined. The `build_job_manifest`
+  docstring explains that the reaper propagates the host's exit status, and
+  that a `pgrep` probe would match the reaper's own argv.
+
+### 6.2 Security context and seccomp
+
+Pod-level `securityContext`:
+
+| Field | Value | Note |
+| --- | --- | --- |
+| `runAsNonRoot` | `true` | |
+| `runAsUser` / `runAsGroup` | `1000660000` (`_RUN_AS_UID`, `_RUN_AS_GID`) | The `sandbox` user of the host image. The constant's comment requires the uid to exist in the image's `/etc/passwd`. |
+| `fsGroup` | `1000660000` | Makes the `home` `emptyDir` group-writable. |
+| `fsGroupChangePolicy` | `OnRootMismatch` | |
+| `seccompProfile.type` | `RuntimeDefault` | The container runtime's default seccomp profile. No custom profile is shipped for the Pod. |
+
+Container-level `securityContext` (both containers):
+`allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`.
+
+Other Pod fields that limit privilege:
+
+- `automountServiceAccountToken: false`, so code in the Pod gets no API token.
+- `serviceAccountName` is the resolved, intentionally powerless account
+  (`_DEFAULT_SERVICE_ACCOUNT` = `omnigent-runner`).
+- The root filesystem stays writable. The module docstring gives the reason:
+  the host writes `/tmp` and `~/.omnigent`.
+- `runtimeClassName` is set only when `sandbox.kubernetes.runtime_class` is
+  configured, for example a Kata Containers or gVisor `RuntimeClass`. When it
+  is unset, the key is absent and the cluster default runtime applies.
+
+The `build_job_manifest` docstring states that this context satisfies Pod
+Security "restricted". The sandbox namespace in
+`deploy/kubernetes/overlays/sandbox-runners/namespace-sandboxes.yaml` enforces
+that level with `pod-security.kubernetes.io/enforce: restricted`.
+
+### 6.3 User namespaces
+
+`build_job_manifest` sets no `hostUsers` field in the Pod spec, and no
+manifest under `deploy/kubernetes/` sets it either (search of the tree at
+`10839ab8`). The launcher therefore does not request a Pod user namespace.
+
+Inference, not traced in this repository: Kubernetes treats an absent
+`hostUsers` as `true`, so the Pod shares the node's user namespace unless the
+cluster changes that default. Isolation on this path comes from the non-root
+uid, the dropped capabilities, `RuntimeDefault` seccomp and, when configured,
+`runtimeClassName`.
+
+The user namespaces in `omnigent/inner/bwrap_sandbox.py` belong to the
+in-process tool sandbox, a separate layer that this guide does not cover.
+
+### 6.4 Resource requests and limits
+
+`_resolve_pod_resources` merges `sandbox.kubernetes.resources` over these
+defaults:
+
+| | CPU | Memory | Constant |
+| --- | --- | --- | --- |
+| Request | `500m` | `1Gi` | `_SANDBOX_CPU_REQUEST`, `_SANDBOX_MEMORY_REQUEST` |
+| Limit | `2` | `4Gi` | `_SANDBOX_CPU_LIMIT`, `_SANDBOX_MEMORY_LIMIT` |
+
+- Each tier (`requests`, `limits`) and field (`cpu`, `memory`) is optional. An
+  omitted field keeps its default.
+- `_parse_kubernetes_resources` in `omnigent/server/managed_hosts.py`
+  validates the block shape at config parse time.
+- `build_job_manifest` gives the same `resources` mapping to the init
+  container and the main container.
+- The comment above the constants explains the sizing: a low request keeps the
+  Pod schedulable on small nodes, and the limit caps a runaway runner at the
+  same 2 vCPU / 4 GiB ceiling as the other launchers.
+
+### 6.5 Credentials, env and volumes
+
+| Item | How it reaches the Pod | Source |
+| --- | --- | --- |
+| Launch token | Env `OMNIGENT_HOST_TOKEN` from `secretKeyRef` to `<job>-token`. The init container gets it only when a repository is cloned. | `build_job_manifest`, `build_token_secret_manifest` |
+| Host id and name | Literal env (`HOST_ID_ENV_VAR`, `HOST_NAME_ENV_VAR`) | `build_job_manifest` |
+| `HOME`, `IS_SANDBOX=1` | Literal env | `build_job_manifest` |
+| Harness credentials, `GIT_TOKEN` | `envFrom` the pre-created Secret `sandbox.kubernetes.secret_name`, on both containers | `build_job_manifest`, `_resolve_secret` |
+| Operator env passthrough | Literal env copied from the server process | `_resolve_sandbox_env` |
+| `OMNIGENT_CONFIG_HOME` | Copied to the init container too. Must resolve under `/home/omnigent` when `host_config` is set, or `build_job_manifest` raises `ValueError`. | `build_job_manifest` |
+| PVC mounts | `persistentVolumeClaim` volumes `pvc-<i>`, host container only, read-only unless opted out | `build_job_manifest`, `_parse_kubernetes_pvc_mounts` |
+| Secret mounts | `secret` volumes `secret-<i>`, host container only, `optional: false`, mode `0440` | `build_job_manifest`, `_parse_kubernetes_secret_mounts` |
+| Node placement | `nodeSelector` defaults to `kubernetes.io/arch: amd64`. An operator entry for that key overrides it. | `build_job_manifest` |
+
+`_resolve_sandbox_env` refuses three kinds of passthrough name with a
+`ClickException`:
+
+- a reserved name (`_RESERVED_ENV_NAMES`)
+- a name with a credential-like segment such as `TOKEN` or `KEY`
+  (`_env_name_is_sensitive`)
+- a name that is not set in the server environment
+
+### 6.6 Job lifecycle fields
+
+| Field | Value | Constant | Effect |
+| --- | --- | --- | --- |
+| `restartPolicy` | `OnFailure` | | The kubelet restarts a crashed container in the same Pod. |
+| `backoffLimit` | `6` | `_JOB_BACKOFF_LIMIT` | Shared by init and main container restarts. |
+| `activeDeadlineSeconds` | `604800` (7 days) | `_JOB_ACTIVE_DEADLINE_S` | Hard lifetime, equal to the token TTL. |
+| `ttlSecondsAfterFinished` | `86400` (24 h) | `_JOB_TTL_SECONDS_AFTER_FINISHED` | Cluster GC of a Job that finished without `terminate`. |
+
+Check of the arithmetic: 7 × 24 × 3600 = 604,800 s, and 24 × 3600 = 86,400 s.
+
+## 7. Readiness
+
+Readiness has three gates, each with its own deadline.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant K as start_host
+    participant KA as Kubernetes API
+    participant MH as _wait_for_host_online
+    participant HS as HostStore
+    participant BR as _bind_and_launch_managed_runner
+    participant TR as TunnelRegistry
+
+    loop every 2 s until pod_ready_timeout, default 90 s
+        K->>KA: list pods job-name equals Job
+        K->>KA: read_namespaced_pod
+        K->>K: check _terminal_failure, phase, _fatal_waiting_reason
+    end
+    K-->>MH: Pod Running
+    loop every 1 s until 120 s
+        MH->>HS: is_online host_id
+    end
+    MH-->>BR: host online
+    BR->>TR: wait_for_runner runner_id, 30 s
+    TR-->>BR: runner connected
+```
+
+1. **Pod running.** `_wait_for_pod_running` finds the Job's Pod with
+   `_find_job_pod` (label selector `job-name=<job>`, skips Pods with a
+   deletion timestamp, prefers a `Running` Pod). It polls every
+   `_POD_READY_POLL_S` (2 s) until the budget from
+   `_resolve_pod_ready_timeout_s` runs out. That budget is
+   `sandbox.kubernetes.pod_ready_timeout_s`, then
+   `OMNIGENT_K8S_POD_READY_TIMEOUT_S`, then `_POD_READY_TIMEOUT_S` (90 s).
+   Phase `Running` means every init container succeeded and the host
+   container started (docstring of `_wait_for_pod_running`). Each API call has
+   a 10 s client timeout (`_POD_READY_REQUEST_TIMEOUT_S`), so a stalled API
+   server cannot block past the deadline.
+2. **Host online.** `_wait_for_host_online` in
+   `omnigent/server/managed_hosts.py` polls `HostStore.is_online` every
+   `_ONLINE_POLL_INTERVAL_S` (1 s) for `MANAGED_HOST_ONLINE_TIMEOUT_S`
+   (120 s). `HostStore.is_online` (`omnigent/stores/host_store.py`) requires
+   `status="online"` and a fresh last-seen time.
+3. **Runner connected.** `_wait_for_managed_runner_tunnel`
+   (`omnigent/server/routes/_sessions/helpers.py`) waits
+   `_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S` (30 s, defined in
+   `omnigent/server/routes/_sessions/common.py`) for the runner tunnel.
+
+A message POST that arrives during the launch waits on the tracker entry in
+`_await_settled_managed_launch` (`helpers.py`) for
+`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`, which is
+`MANAGED_HOST_ONLINE_TIMEOUT_S + 120` = 240 s.
+
+The progress stages the client sees come from `_publish_sandbox_status`:
+`provisioning` (`_schedule_managed_launch`), `cloning` and `starting`
+(launcher `on_stage`; the Kubernetes launcher emits only `starting`),
+`connecting` and `ready` (`_bind_and_launch_managed_runner`), or `failed`.
+
+## 8. Failure paths
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant K as start_host
+    participant RS as _register_and_start_host
+    participant MH as terminate_managed_host
+    participant PR as _provision_managed_sandbox
+    participant T as ManagedLaunchTracker
+
+    K->>K: _wait_for_pod_running raises ClickException
+    K->>K: _best_effort_delete Job and token Secret
+    K-->>RS: ClickException
+    RS->>MH: terminate sandbox, delete host row, revoke token
+    RS-->>PR: HTTPException 502
+    PR->>T: fail session_id with detail
+    PR->>PR: publish failed with detail
+```
+
+Synchronous failures, returned on the create POST:
+
+| Condition | Result | Source |
+| --- | --- | --- |
+| No `sandbox:` config | `INVALID_INPUT` | `_schedule_managed_launch` |
+| Named provider not offered | `INVALID_INPUT` | `_schedule_managed_launch` |
+| Malformed repository URL | Request validation error | `_check_managed_host_fields`, `parse_repo_workspace` |
+
+Failures in the background launch end in `ManagedLaunchTracker.fail` and a
+`failed` status, through `_provision_managed_sandbox` or
+`_bind_and_launch_managed_runner`:
+
+| Stage | Condition | Detection | Message source |
+| --- | --- | --- | --- |
+| Prepare | `kubernetes` package missing | `_ensure_sdk` | `ClickException`, wrapped as HTTP 502 by `launch_managed_host` |
+| Client | No in-cluster config and no kubeconfig | `_load_clients` | `ClickException` |
+| Config | Bad env passthrough or name override | `_resolve_sandbox_env`, `_validate_k8s_name_env` | `ClickException` |
+| Create | API error on Secret or Job create | `start_host` | `_format_api_error`; a 403 adds a pointer to the `sandbox-runners` overlay |
+| Create | Network or timeout error | `start_host` | `timed out creating Kubernetes job ...` |
+| Pod | No child Pod before the deadline | `_wait_for_pod_running` | `did not create a child pod within ...` |
+| Pod | 401 or 403 while listing or reading the Pod | `_find_job_pod`, `_wait_for_pod_running` | `_format_api_error` |
+| Pod | Pod phase `Failed` (backoff limit reached) | `_terminal_failure` | Init or host exit code, with the container log tail |
+| Pod | Host container in `CrashLoopBackOff` | `_terminal_failure` | Restart count, with the log tail |
+| Pod | `InvalidImageName`, `CreateContainerConfigError`, `RunContainerError` | `_fatal_waiting_reason` | Waiting reason and message |
+| Pod | Pod not `Running` at the deadline | `_wait_for_pod_running` | Last phase, plus `_current_wait_reason` such as `ImagePullBackOff` or `Unschedulable` |
+| Pod | Pod deleted (404) | `_wait_for_pod_running` | Rediscovers the Pod. Fails only at the deadline. |
+| Host | Host not online within 120 s | `_wait_for_host_online` | HTTP 502 naming `/tmp/omnigent-host.log` |
+| Bind | Session deleted during provisioning | `_bind_and_launch_managed_runner` | Sandbox torn down |
+| Runner | Host reports harness not configured | `_bind_and_launch_managed_runner` | Fresh sandbox torn down |
+| Runner | Runner tunnel not connected in 30 s | `_wait_for_managed_runner_tunnel` | `managed runner did not connect after launch` |
+
+Design choices visible in the code:
+
+- `_FATAL_WAITING_REASONS` leaves out `ImagePull*` and `Unschedulable` on
+  purpose. The kubelet retries image pulls, and cluster autoscalers scale up
+  while Pods wait. These cases fail only at the deadline (constant comment in
+  `kubernetes.py`).
+- `_terminal_failure` does not treat one non-zero exit as terminal, because
+  `OnFailure` restarts the container. It runs before the `Running` check,
+  since a crash-looping Pod stays in phase `Running`.
+- `_pod_failure_message` appends recent Pod events (`_recent_events`), the
+  last 20 log lines of the failed container (`_pod_log_tail`, capped at 1,500
+  characters) and a `kubectl describe` hint. Each lookup is best effort.
+
+Cleanup on failure:
+
+- Inside `start_host`, any create or wait failure calls `_best_effort_delete`,
+  which deletes the Job (foreground propagation) and the token Secret and logs
+  a warning instead of raising.
+- `_register_and_start_host` catches any exception after the token is armed.
+  For a first launch it calls `terminate_managed_host`, which deletes the
+  sandbox and the host row, and so revokes the token. For a relaunch it
+  terminates the new sandbox with `_terminate_sandbox_best_effort` and calls
+  `HostStore.revoke_launch_token`, keeping the host row. It re-raises as
+  HTTP 502 `managed sandbox host startup failed: ...`.
+- `_provision_managed_sandbox` turns an `HTTPException` or any other exception
+  into `tracker.fail` and a `failed` status, because the background task has
+  no caller to raise to.
+
+## 9. Teardown, resume and the agent_sandbox variant
+
+- `KubernetesSandboxLauncher.terminate` deletes the Job (foreground
+  propagation), a bare Pod with the same name left by the older launcher (a
+  `TODO(v0.29)` marks it for removal), and the token Secret. Each delete runs
+  independently through `_delete_with_retry`: 404 counts as success, transient
+  network errors get 3 attempts (`_DELETE_MAX_ATTEMPTS`) 1 s apart, and other
+  API errors raise after the remaining deletes run.
+- `KubernetesSandboxLauncher.resume` calls `terminate`, so the wake path can
+  call `start_host` again with the same sandbox id and a new token. Operator
+  PVCs are not touched (docstring of `resume`).
+- `AgentSandboxLauncher` (`omnigent/onboarding/sandboxes/agent_sandbox.py`)
+  reuses the same Pod spec, but `_create_workload` wraps it in an
+  `agents.x-k8s.io` `Sandbox` resource instead of a Job. Its module docstring
+  describes `spec.shutdownTime` as an inactivity deadline that `keep_alive`
+  pushes forward while a runner tunnel is live
+  (`omnigent/server/managed_host_keepalive.py`). The provider name is
+  `agent_sandbox` and it reads the same `sandbox.kubernetes` block
+  (`_parse_single_provider_sandbox_config`).
+
+## 10. Cluster prerequisites
+
+From `deploy/kubernetes/overlays/sandbox-runners/`:
+
+- `namespace-sandboxes.yaml` creates `omnigent-sandboxes` with Pod Security
+  `restricted` set for enforce, warn and audit.
+- `role.yaml` grants the server ServiceAccount, in that namespace:
+  `jobs` create/get/delete, `sandboxes` (agents.x-k8s.io)
+  create/get/patch/delete, `pods` create/list/get/delete, `pods/log` get,
+  `secrets` create/delete, `events` list. These match the calls in
+  `start_host`, `_find_job_pod`, `_pod_log_tail`, `_recent_events`,
+  `terminate` and `AgentSandboxLauncher`.
+- `_format_api_error` names this overlay in its 403 hint.
+
+## Known gaps
+
+- **User namespaces are not configured** (section 6.3). A guide reader who
+  expects `hostUsers: false` should know that the launcher does not set it.
+- **No readiness probe.** The server's "ready" signal is the host registering
+  over its tunnel, not a Kubernetes probe (`build_job_manifest` docstring).
+- **Server shutdown during a launch** can leave a Pod running until
+  `activeDeadlineSeconds` or the token TTL expires (docstring of
+  `_run_managed_launch`).
+- **Out of scope:** the host's tunnel protocol (`omnigent/host/connect.py`),
+  the in-process tool sandboxes (`omnigent/inner/bwrap_sandbox.py`,
+  `omnigent/inner/_seccomp.py`) and the inactive-sandbox reaper
+  (`omnigent/server/managed_sandbox_reaper.py`).
+- No ADRs exist in this repository (`docs/adr/` is absent at `10839ab8`), so
+  this guide cites code and docstrings only.
